@@ -443,6 +443,7 @@ class BaiduClientApi {
     // 1. 首检：获取文件总大小（x-bs-file-size 或 Content-Range）
     final headReq = http.Request('GET', uri);
     headReq.headers['User-Agent'] = BaiduClientConfig.ua;
+    headReq.headers['Accept-Encoding'] = 'identity';
     if (cookieHeader.isNotEmpty) headReq.headers['Cookie'] = cookieHeader;
     headReq.headers['Range'] = 'bytes=0-0';
     final headResp = await http.Response.fromStream(
@@ -472,6 +473,7 @@ class BaiduClientApi {
       // 小文件或未知大小：串行单块下载
       final req = http.Request('GET', uri);
       req.headers['User-Agent'] = BaiduClientConfig.ua;
+      req.headers['Accept-Encoding'] = 'identity';
       if (cookieHeader.isNotEmpty) req.headers['Cookie'] = cookieHeader;
       req.headers['Range'] = 'bytes=0-';
       final resp = await http.Response.fromStream(
@@ -594,6 +596,7 @@ class BaiduClientApi {
       try {
         final req = http.Request('GET', uri);
         req.headers['User-Agent'] = BaiduClientConfig.ua;
+        req.headers['Accept-Encoding'] = 'identity';
         if (cookieHeader.isNotEmpty) req.headers['Cookie'] = cookieHeader;
         req.headers['Range'] = 'bytes=$start-$end';
         final streamed = await _client

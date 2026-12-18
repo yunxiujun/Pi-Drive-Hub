@@ -18,6 +18,19 @@ enum McpWriteAccess {
   allowDirect,
 }
 
+/// 权限展示徽章条目（用于令牌卡片直观显示各模块权限）。
+class McpScopeBadge {
+  final String module;
+  final String level;
+  final bool isWritable;
+
+  const McpScopeBadge({
+    required this.module,
+    required this.level,
+    required this.isWritable,
+  });
+}
+
 /// 单个客户端令牌的细粒度权限集。
 class McpTokenScopes {
   /// 只读浏览：查已连接网盘状态、列目录、搜索、查传输队列与落盘路径
@@ -73,6 +86,58 @@ class McpTokenScopes {
     lines.add('上传与新建文件夹：${_accessLabel(upload)}');
     lines.add('重命名与移动（不含删除）：${_accessLabel(manage)}');
     return lines;
+  }
+
+  /// 生成用于卡片展示的模块权限徽章列表。
+  List<McpScopeBadge> describeBadges() {
+    final badges = <McpScopeBadge>[];
+    if (browseReadOnly) {
+      badges.add(const McpScopeBadge(
+        module: '网盘浏览',
+        level: '只读',
+        isWritable: false,
+      ));
+    }
+    if (download == McpWriteAccess.confirmRequired) {
+      badges.add(const McpScopeBadge(
+        module: '下载文件',
+        level: '需确认',
+        isWritable: true,
+      ));
+    } else if (download == McpWriteAccess.allowDirect) {
+      badges.add(const McpScopeBadge(
+        module: '下载文件',
+        level: '可写',
+        isWritable: true,
+      ));
+    }
+    if (upload == McpWriteAccess.confirmRequired) {
+      badges.add(const McpScopeBadge(
+        module: '上传新建',
+        level: '需确认',
+        isWritable: true,
+      ));
+    } else if (upload == McpWriteAccess.allowDirect) {
+      badges.add(const McpScopeBadge(
+        module: '上传新建',
+        level: '可写',
+        isWritable: true,
+      ));
+    }
+    if (manage == McpWriteAccess.confirmRequired) {
+      badges.add(const McpScopeBadge(
+        module: '整理移动',
+        level: '需确认',
+        isWritable: true,
+      ));
+    } else if (manage == McpWriteAccess.allowDirect) {
+      badges.add(const McpScopeBadge(
+        module: '整理移动',
+        level: '可写',
+        isWritable: true,
+      ));
+    }
+    return badges;
   }
 
   String summaryTag() {
@@ -132,13 +197,14 @@ class McpTokenScopes {
   }
 }
 
-/// 已签发的客户端令牌元数据（不包含明文 Key，仅存哈希摘要与非敏感前缀）。
+/// 已签发的客户端令牌元数据（JSON 中不包含明文 Key，明文密文单独由本机 DPAPI 加密保存）。
 class McpClientToken {
   final String id;
   final String clientName;
   final String keyPrefix;
   final String keyHash;
   final McpTokenScopes scopes;
+  final bool hasStoredSecret;
   final DateTime createdAt;
   final DateTime? lastUsedAt;
   final DateTime? revokedAt;
@@ -149,6 +215,7 @@ class McpClientToken {
     required this.keyPrefix,
     required this.keyHash,
     required this.scopes,
+    this.hasStoredSecret = false,
     required this.createdAt,
     this.lastUsedAt,
     this.revokedAt,
@@ -158,15 +225,21 @@ class McpClientToken {
   bool get isActive => !isRevoked;
 
   McpClientToken copyWith({
+    String? clientName,
+    String? keyPrefix,
+    String? keyHash,
+    McpTokenScopes? scopes,
+    bool? hasStoredSecret,
     DateTime? lastUsedAt,
     DateTime? revokedAt,
   }) {
     return McpClientToken(
       id: id,
-      clientName: clientName,
-      keyPrefix: keyPrefix,
-      keyHash: keyHash,
-      scopes: scopes,
+      clientName: clientName ?? this.clientName,
+      keyPrefix: keyPrefix ?? this.keyPrefix,
+      keyHash: keyHash ?? this.keyHash,
+      scopes: scopes ?? this.scopes,
+      hasStoredSecret: hasStoredSecret ?? this.hasStoredSecret,
       createdAt: createdAt,
       lastUsedAt: lastUsedAt ?? this.lastUsedAt,
       revokedAt: revokedAt ?? this.revokedAt,
@@ -179,6 +252,7 @@ class McpClientToken {
         'keyPrefix': keyPrefix,
         'keyHash': keyHash,
         'scopes': scopes.toJson(),
+        'hasStoredSecret': hasStoredSecret,
         'createdAt': createdAt.toIso8601String(),
         'lastUsedAt': lastUsedAt?.toIso8601String(),
         'revokedAt': revokedAt?.toIso8601String(),
@@ -193,6 +267,7 @@ class McpClientToken {
       scopes: McpTokenScopes.fromJson(
         (json['scopes'] as Map?)?.cast<String, dynamic>() ?? const {},
       ),
+      hasStoredSecret: json['hasStoredSecret'] == true,
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
           DateTime.now(),
       lastUsedAt: json['lastUsedAt'] != null

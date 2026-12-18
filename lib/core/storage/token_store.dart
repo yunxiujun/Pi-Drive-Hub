@@ -107,6 +107,9 @@ class IsolatedFileTokenStoreBackend implements TokenStoreBackend {
 class TokenStore {
   static TokenStoreBackend _defaultBackend = const SecureStorageBackend();
 
+  /// 当前生效的默认加密/隔离存储后端。
+  static TokenStoreBackend get defaultBackend => _defaultBackend;
+
   /// 配置全局默认后端（用于隔离目录运行或测试）。
   static void configureDefaultBackend(TokenStoreBackend backend) {
     _defaultBackend = backend;

@@ -7,7 +7,7 @@
 /// 4. 写操作支持「先预览、用户界面确认后再落盘执行」，有效期 15 分钟，
 ///    拒绝/过期/撤销/服务重启后均不可执行。
 /// 5. 严禁输出 Cookie、BDUSS、__puus、AccessToken、直链 URL 或明文 Key。
-/// 6. 严禁提供云端删除、任意命令执行或跳出白名单目录的文件读写。
+/// 6. 严禁提供云端删除或任意系统命令执行能力。
 library;
 
 import 'dart:async';
@@ -35,7 +35,6 @@ abstract class McpDriveFacade {
   DownloadManager get downloadManager;
   UploadManager get uploadManager;
   String get defaultDownloadDir;
-  List<String> get allowedLocalDirs;
 
   /// 解析并确保目标网盘已恢复会话（不主动弹出 WebView）。
   Future<CloudProvider> resolveReadyProvider(String? providerId);
@@ -101,6 +100,10 @@ class McpServer extends ChangeNotifier {
         if (token == null || token.isRevoked) {
           req.status = McpApprovalStatus.revoked;
           req.resultMessage = '关联令牌已撤销，申请自动作废';
+          changed = true;
+        } else if (!_hasToolPermission(token.scopes, req.toolName)) {
+          req.status = McpApprovalStatus.rejected;
+          req.resultMessage = '令牌权限已收紧，申请自动作废';
           changed = true;
         }
       }
@@ -348,7 +351,7 @@ class McpServer extends ChangeNotifier {
             },
             'serverInfo': {
               'name': 'pi-drive-hub-mcp',
-              'version': '1.1.0',
+              'version': '1.1.1',
             },
           });
           return;
@@ -447,7 +450,7 @@ class McpServer extends ChangeNotifier {
         {
           'name': 'get_status',
           'description':
-              '查询 PI 网盘当前登录状态、各网盘通道、默认下载目录与允许读写的本机目录白名单（不返回任何登录凭证）。',
+              '查询 PI 网盘当前登录状态、各网盘通道与默认下载目录（不返回任何登录凭证）。',
           'inputSchema': {
             'type': 'object',
             'properties': const <String, dynamic>{},
@@ -547,7 +550,7 @@ class McpServer extends ChangeNotifier {
       list.addAll([
         {
           'name': 'start_download',
-          'description': '将网盘文件下载到本机白名单目录中$confirmNote。',
+          'description': '将网盘文件下载到本机目录中$confirmNote。',
           'inputSchema': {
             'type': 'object',
             'properties': {
@@ -557,7 +560,7 @@ class McpServer extends ChangeNotifier {
               },
               'local_dir': {
                 'type': 'string',
-                'description': '可选本机保存目录（必须位于白名单目录内；省略则用默认下载目录）',
+                'description': '可选本机保存目录（省略则使用默认下载目录）',
               },
               'provider': {
                 'type': 'string',
@@ -594,13 +597,13 @@ class McpServer extends ChangeNotifier {
       list.addAll([
         {
           'name': 'start_upload',
-          'description': '将本机白名单目录内的文件上传到网盘指定目录$confirmNote。',
+          'description': '将本机文件上传到网盘指定目录$confirmNote。',
           'inputSchema': {
             'type': 'object',
             'properties': {
               'local_path': {
                 'type': 'string',
-                'description': '本机文件完整路径（必须位于允许的本地目录白名单内）',
+                'description': '本机文件完整路径',
               },
               'remote_dir': {
                 'type': 'string',
@@ -799,7 +802,6 @@ class McpServer extends ChangeNotifier {
                   })
               .toList(),
           'default_download_dir': facade.defaultDownloadDir,
-          'allowed_local_dirs': facade.allowedLocalDirs,
           'active_downloads': facade.downloadManager.runningOrQueuedCount,
           'active_uploads': facade.uploadManager.runningOrQueuedCount,
         };
@@ -878,11 +880,8 @@ class McpServer extends ChangeNotifier {
         final localDir = (args['local_dir']?.toString() ?? '').trim();
         final targetDir =
             localDir.isEmpty ? facade.defaultDownloadDir : localDir;
-        if (targetDir.isEmpty) {
-          return '未配置默认下载目录且未指定 local_dir';
-        }
-        if (!_isPathWithinAllowedDirs(targetDir)) {
-          return '目标本地目录不在允许的白名单范围内';
+        if (targetDir.isEmpty || targetDir.contains('\x00')) {
+          return '未配置默认下载目录或 local_dir 路径无效';
         }
         return null;
 
@@ -901,13 +900,11 @@ class McpServer extends ChangeNotifier {
 
       case 'start_upload':
         final localPath = (args['local_path']?.toString() ?? '').trim();
-        if (localPath.isEmpty) return 'local_path 不能为空';
-        if (!_isPathWithinAllowedDirs(localPath)) {
-          return '上传源文件路径不在允许的本机目录白名单范围内';
+        if (localPath.isEmpty || localPath.contains('\x00')) {
+          return 'local_path 不能为空或包含非法字符';
         }
-        final f = File(localPath);
-        if (!f.existsSync()) {
-          return '本机文件不存在';
+        if (!FileSystemEntity.isFileSync(localPath)) {
+          return '本机文件不存在或不是普通文件';
         }
         return null;
 
@@ -1046,8 +1043,8 @@ class McpServer extends ChangeNotifier {
         final requestedDir = (args['local_dir']?.toString() ?? '').trim();
         final targetDir =
             requestedDir.isEmpty ? facade.defaultDownloadDir : requestedDir;
-        if (!_isPathWithinAllowedDirs(targetDir)) {
-          throw StateError('目标目录超出白名单范围');
+        if (targetDir.isEmpty || targetDir.contains('\x00')) {
+          throw StateError('目标下载目录无效');
         }
         final provider =
             await facade.resolveReadyProvider(args['provider']?.toString());
@@ -1103,11 +1100,11 @@ class McpServer extends ChangeNotifier {
 
       case 'start_upload':
         final localPath = args['local_path'].toString().trim();
-        if (!_isPathWithinAllowedDirs(localPath)) {
-          throw StateError('上传源文件超出白名单范围');
+        if (localPath.isEmpty || localPath.contains('\x00')) {
+          throw StateError('上传源文件路径无效');
         }
-        if (!File(localPath).existsSync()) {
-          throw StateError('本机文件不存在');
+        if (!FileSystemEntity.isFileSync(localPath)) {
+          throw StateError('本机文件不存在或不是普通文件');
         }
         final remoteDir =
             _normalizeCloudPath(args['remote_dir']?.toString() ?? '/');
@@ -1166,85 +1163,7 @@ class McpServer extends ChangeNotifier {
     }
   }
 
-  // ==================== 路径安全校验与格式化 ====================
-
-  /// 严格校验目标本地路径是否在白名单目录内（防止 `..` 路径穿越与前缀伪造）。
-  bool _isPathWithinAllowedDirs(String candidatePath) {
-    final allowed = facade.allowedLocalDirs;
-    if (allowed.isEmpty) return false;
-
-    final normalizedCandidate = _normalizeLocalPath(candidatePath);
-    if (normalizedCandidate == null) return false;
-
-    for (final rawDir in allowed) {
-      final normalizedDir = _normalizeLocalPath(rawDir);
-      if (normalizedDir == null) continue;
-      if (normalizedCandidate == normalizedDir) return true;
-      final prefix = normalizedDir.endsWith(Platform.pathSeparator)
-          ? normalizedDir
-          : '$normalizedDir${Platform.pathSeparator}';
-      if (normalizedCandidate.startsWith(prefix)) return true;
-    }
-    return false;
-  }
-
-  String? _normalizeLocalPath(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return null;
-    try {
-      // 解析 .. 和 . 片段
-      var abs = File(trimmed).absolute.path;
-      // 处理符号链接的父目录（若存在）
-      final entity = FileSystemEntity.typeSync(abs);
-      if (entity != FileSystemEntityType.notFound) {
-        abs = File(abs).resolveSymbolicLinksSync();
-      }
-      // 规范化分隔符与 .. 段
-      final canonical = _canonicalizePathSegments(abs);
-      return Platform.isWindows ? canonical.toLowerCase() : canonical;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  static String _canonicalizePathSegments(String path) {
-    final isUnc = Platform.isWindows && path.startsWith(r'\\');
-    final normalized = path.replaceAll('/', Platform.pathSeparator);
-    final parts = normalized.split(Platform.pathSeparator);
-    final stack = <String>[];
-    String rootPrefix = '';
-
-    var startIdx = 0;
-    if (isUnc) {
-      rootPrefix = r'\\';
-      while (startIdx < parts.length && parts[startIdx].isEmpty) {
-        startIdx++;
-      }
-    } else if (Platform.isWindows &&
-        parts.isNotEmpty &&
-        RegExp(r'^[a-zA-Z]:$').hasMatch(parts[0])) {
-      rootPrefix = '${parts[0]}${Platform.pathSeparator}';
-      startIdx = 1;
-    } else if (normalized.startsWith('/')) {
-      rootPrefix = '/';
-      startIdx = 1;
-    }
-
-    for (var i = startIdx; i < parts.length; i++) {
-      final seg = parts[i];
-      if (seg.isEmpty || seg == '.') continue;
-      if (seg == '..') {
-        if (stack.isNotEmpty) stack.removeLast();
-        continue;
-      }
-      stack.add(seg);
-    }
-
-    if (stack.isEmpty) {
-      return rootPrefix.isEmpty ? Platform.pathSeparator : rootPrefix;
-    }
-    return '$rootPrefix${stack.join(Platform.pathSeparator)}';
-  }
+  // ==================== 路径规范化与格式化 ====================
 
   static String _normalizeCloudPath(String raw) {
     final trimmed = raw.trim().replaceAll('\\', '/');

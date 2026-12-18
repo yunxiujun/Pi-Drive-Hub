@@ -121,7 +121,10 @@ void main() {
       settingsStore: MemoryAppSettingsStore(
         const AppSettings(defaultDownloadDir: 'C:\\Temp\\PiDriveUiTest'),
       ),
-      authService: McpAuthService(repository: MemoryMcpTokenRepository()),
+      authService: McpAuthService(
+        repository: MemoryMcpTokenRepository(),
+        secretBackend: MemoryTokenStoreBackend(),
+      ),
       registerDefaults: false,
     );
     await appState.initialize();
@@ -140,25 +143,47 @@ void main() {
     expect(find.text('项目详情'), findsOneWidget);
     expect(find.text('下载到默认目录'), findsOneWidget);
 
-    // 3. 切到 MCP 服务页并生成新 Key（验证一次性明文与一键复制说明弹窗）
+    // 3. 切到 MCP 服务页：无白名单卡片，生成新令牌后可随时查看/复制/改权限/展开连接说明
     await tester.tap(find.text('MCP 服务'));
     await tester.pumpAndSettle();
-    expect(find.text('生成新 Key'), findsOneWidget);
+    expect(find.textContaining('白名单'), findsNothing);
+    expect(find.text('生成新令牌'), findsOneWidget);
 
-    await tester.tap(find.text('生成新 Key'));
+    await tester.tap(find.text('生成新令牌'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('生成 Key'));
+    await tester.tap(find.text('生成令牌'));
     await tester.pumpAndSettle();
 
-    expect(find.text('MCP 令牌已生成（仅显示一次）'), findsOneWidget);
+    expect(find.text('MCP 令牌已生成'), findsOneWidget);
     expect(find.text('一键复制给 AI'), findsOneWidget);
-    await tester.tap(find.text('关闭并隐藏明文'));
+    await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
 
-    // 4. 切到设置页验证外观与减少动态开关
+    // 卡片上应可直接看到 改权限 / 查看 / 复制令牌 / 复制对话 / 撤销 / 连接说明
+    expect(find.text('改权限'), findsOneWidget);
+    expect(find.text('查看'), findsOneWidget);
+    expect(find.text('复制令牌'), findsOneWidget);
+    expect(find.text('复制对话'), findsOneWidget);
+    expect(find.text('连接说明（可折叠）'), findsOneWidget);
+
+    // 点击「查看」后显示完整令牌，再次点击「隐藏」后收起
+    await tester.tap(find.text('查看'));
+    await tester.pumpAndSettle();
+    expect(find.text('隐藏'), findsOneWidget);
+    expect(find.textContaining('pidrive_'), findsOneWidget);
+    await tester.tap(find.text('隐藏'));
+    await tester.pumpAndSettle();
+
+    // 展开连接说明
+    await tester.tap(find.text('连接说明（可折叠）'));
+    await tester.pumpAndSettle();
+    expect(find.text('复制 JSON 配置'), findsOneWidget);
+
+    // 4. 切到设置页验证外观、减少动态与字体说明
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.text('减少动态效果与模糊材质'), findsOneWidget);
+    expect(find.text('界面字体 · MiSans 与 Inter'), findsOneWidget);
 
     // 5. 窄窗（780px）回归检查无布局溢出
     tester.view.physicalSize = const Size(780, 620);

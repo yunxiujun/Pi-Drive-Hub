@@ -103,9 +103,6 @@ class AppState extends ChangeNotifier implements McpDriveFacade {
   @override
   String get defaultDownloadDir => _settings.defaultDownloadDir;
 
-  @override
-  List<String> get allowedLocalDirs => _settings.effectiveAllowedDirs;
-
   ThemeMode get themeMode {
     switch (_settings.themePreference) {
       case AppThemePreference.light:
@@ -396,16 +393,7 @@ class AppState extends ChangeNotifier implements McpDriveFacade {
   Future<void> setDefaultDownloadDir(String dir) async {
     final trimmed = dir.trim();
     if (trimmed.isEmpty) return;
-    final dirs = List<String>.from(_settings.mcpAllowedLocalDirs);
-    if (dirs.isNotEmpty && !dirs.contains(trimmed)) {
-      dirs.add(trimmed);
-    }
-    await updateSettings(
-      _settings.copyWith(
-        defaultDownloadDir: trimmed,
-        mcpAllowedLocalDirs: dirs,
-      ),
-    );
+    await updateSettings(_settings.copyWith(defaultDownloadDir: trimmed));
   }
 
   Future<bool> setMcpEnabled(bool enabled, {int? port}) async {
@@ -437,9 +425,6 @@ class AppState extends ChangeNotifier implements McpDriveFacade {
     }
     return true;
   }
-
-  Future<void> setMcpAllowedLocalDirs(List<String> dirs) =>
-      updateSettings(_settings.copyWith(mcpAllowedLocalDirs: dirs));
 
   // ==================== McpDriveFacade 实现 ====================
 

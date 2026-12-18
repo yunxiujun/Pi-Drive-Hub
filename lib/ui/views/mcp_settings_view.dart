@@ -1,16 +1,12 @@
 /// MCP 服务设置与审批控制台：
-/// 严格遵循《新项目的 MCP 接入规范（2026-12-17）》：
-/// - 独立服务开关、端口配置（固定回环 127.0.0.1）、服务地址显示；
-/// - 允许 AI 读写的本地目录白名单管理；
-/// - 待确认写入申请队列（预览操作详情、剩余有效期、确认执行 / 拒绝、刷新）；
-/// - 独立客户端 Key 管理：默认只读、按模块区分未授权/需确认/直接执行；
-///   签发时仅显示一次明文并提供「一键复制给 AI」完整接入说明，关闭后永不再显示明文；
-///   支持随时撤销并立即失效。
+/// - 独立服务开关、端口配置（固定本机回环 127.0.0.1）、服务地址复制；
+/// - 待确认写入申请队列（预览操作详情、剩余有效期、确认执行 / 拒绝）；
+/// - 客户端令牌卡片：支持随时「改权限 / 查看 / 复制令牌 / 复制对话（一键发给 AI）/ 撤销」
+///   以及可折叠的「连接说明」；令牌密文使用 Windows DPAPI 加密保存在本机。
 library;
 
 import 'dart:convert';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -33,6 +29,7 @@ class McpSettingsView extends StatefulWidget {
 class _McpSettingsViewState extends State<McpSettingsView> {
   late final TextEditingController _portCtrl;
   bool _toggling = false;
+  bool _showRevoked = false;
 
   @override
   void initState() {
@@ -80,38 +77,69 @@ class _McpSettingsViewState extends State<McpSettingsView> {
     _toast(ok ? 'MCP 端口已更新为 $parsed' : '端口切换失败，可能已被占用');
   }
 
-  Future<void> _addAllowedDir() async {
-    final picked = await FilePicker.platform.getDirectoryPath();
-    if (picked == null || picked.trim().isEmpty) return;
-    final next = List<String>.from(widget.appState.allowedLocalDirs);
-    if (!next.contains(picked)) {
-      next.add(picked);
-      await widget.appState.setMcpAllowedLocalDirs(next);
-      _toast('已添加到本机白名单目录');
-    }
-  }
-
-  Future<void> _removeAllowedDir(String dir) async {
-    final next = List<String>.from(widget.appState.allowedLocalDirs)
-      ..remove(dir);
-    await widget.appState.setMcpAllowedLocalDirs(next);
-  }
-
-  Future<void> _openCreateKeyDialog() async {
+  Future<void> _openCreateTokenDialog() async {
     final issued = await showDialog<IssuedMcpToken>(
       context: context,
-      builder: (ctx) => _CreateMcpKeyDialog(appState: widget.appState),
+      builder: (ctx) => _McpTokenEditorDialog(appState: widget.appState),
     );
     if (issued == null || !mounted) return;
 
-    // 签发后立即展示一次性明文与「一键复制给 AI」完整接入说明
     await showDialog<void>(
       context: context,
-      barrierDismissible: false,
-      builder: (ctx) => _RevealMcpKeyDialog(
+      builder: (ctx) => _IssuedMcpTokenDialog(
         issued: issued,
         endpointUrl: widget.appState.mcpServer.endpointUrl,
-        allowedLocalDirs: widget.appState.allowedLocalDirs,
+        defaultDownloadDir: widget.appState.defaultDownloadDir,
+      ),
+    );
+  }
+
+  Future<void> _openEditTokenDialog(McpClientToken token) async {
+    final updated = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => _McpTokenEditorDialog(
+        appState: widget.appState,
+        editingToken: token,
+      ),
+    );
+    if (updated == true && mounted) {
+      _toast('已更新「${token.clientName}」的权限');
+    }
+  }
+
+  Future<void> _confirmRotateSecret(McpClientToken token) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重置令牌密钥'),
+        content: Text(
+          '将为「${token.clientName}」生成新密钥并加密保存（保留名称与权限）。旧密钥将立即失效，已配置的 AI 客户端需更新为新密钥。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认重置'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    final issued =
+        await widget.appState.mcpAuthService.rotateTokenSecret(token.id);
+    if (issued == null || !mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => _IssuedMcpTokenDialog(
+        issued: issued,
+        endpointUrl: widget.appState.mcpServer.endpointUrl,
+        defaultDownloadDir: widget.appState.defaultDownloadDir,
+        isRotated: true,
       ),
     );
   }
@@ -123,7 +151,7 @@ class _McpSettingsViewState extends State<McpSettingsView> {
       builder: (ctx) => AlertDialog(
         title: const Text('撤销 MCP 令牌'),
         content: Text(
-          '确定撤销客户端「${token.clientName}」（${token.keyPrefix}）的访问权限吗？撤销将立即生效，关联的待确认申请也会同步作废。',
+          '确定撤销客户端「${token.clientName}」（${token.keyPrefix}）的访问权限吗？撤销将立即生效并删除本机保存的密钥密文，关联的待确认申请也会同步作废。',
         ),
         actions: [
           TextButton(
@@ -169,7 +197,8 @@ class _McpSettingsViewState extends State<McpSettingsView> {
         final running = server.isRunning;
         final pending = server.pendingApprovals;
         final allApprovals = server.approvals;
-        final tokens = auth.tokens;
+        final activeTokens = auth.activeTokens;
+        final revokedTokens = auth.revokedTokens;
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -214,7 +243,7 @@ class _McpSettingsViewState extends State<McpSettingsView> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '标准 Streamable HTTP（protocolVersion 2025-11-25），让本机 AI 安全浏览网盘、下载文件到白名单目录或上传本地文件。',
+                          '标准 Streamable HTTP（protocolVersion 2025-11-25），让本机 AI 直接浏览网盘、下载文件到本机或上传本地文件。',
                           style: TextStyle(fontSize: 12.5, color: p.muted),
                         ),
                       ],
@@ -239,11 +268,14 @@ class _McpSettingsViewState extends State<McpSettingsView> {
                     children: [
                       _buildEndpointCard(p, server, running),
                       const SizedBox(height: 16),
+                      _buildTokensSection(
+                        p,
+                        server,
+                        activeTokens,
+                        revokedTokens,
+                      ),
+                      const SizedBox(height: 16),
                       _buildApprovalsCard(p, server, pending, allApprovals),
-                      const SizedBox(height: 16),
-                      _buildTokensCard(p, tokens),
-                      const SizedBox(height: 16),
-                      _buildAllowedDirsCard(p),
                     ],
                   ),
                 ),
@@ -361,6 +393,173 @@ class _McpSettingsViewState extends State<McpSettingsView> {
     );
   }
 
+  Widget _buildTokensSection(
+    AppPalette p,
+    McpServer server,
+    List<McpClientToken> activeTokens,
+    List<McpClientToken> revokedTokens,
+  ) {
+    return SectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 柔和安全提示横幅
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: p.pale.withValues(alpha: 0.72),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.accent.withValues(alpha: 0.16)),
+            ),
+            child: Text(
+              '持有令牌即可按已勾选权限访问你的网盘，请只交给你信任的本机 AI 客户端。令牌密文已通过本机 DPAPI 加密保存，后续进入本页随时可查看、复制或修改权限。',
+              style: TextStyle(
+                fontSize: 12.5,
+                color: p.sidebarSelectedText,
+                height: 1.5,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Text(
+                '已生成的令牌（${activeTokens.length}）',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: p.ink,
+                  fontFeatures: AppFonts.tabular,
+                ),
+              ),
+              const Spacer(),
+              FilledButton.icon(
+                onPressed: _openCreateTokenDialog,
+                icon: const Icon(Icons.key_rounded, size: 17),
+                label: const Text('生成新令牌'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          if (activeTokens.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 16),
+              decoration: BoxDecoration(
+                color: p.surfaceSubtle,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.edge),
+              ),
+              child: Text(
+                '尚未生成任何有效令牌。点击右上角「生成新令牌」，生成后可随时在此查看、复制令牌或一键复制给 AI。',
+                style: TextStyle(fontSize: 13, color: p.muted),
+              ),
+            )
+          else
+            Column(
+              children: [
+                for (var i = 0; i < activeTokens.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 12),
+                  _McpTokenCard(
+                    key: ValueKey(activeTokens[i].id),
+                    token: activeTokens[i],
+                    appState: widget.appState,
+                    endpointUrl: server.endpointUrl,
+                    onEdit: () => _openEditTokenDialog(activeTokens[i]),
+                    onRotate: () => _confirmRotateSecret(activeTokens[i]),
+                    onRevoke: () => _confirmRevoke(activeTokens[i]),
+                    onToast: _toast,
+                  ),
+                ],
+              ],
+            ),
+          if (revokedTokens.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                InkWell(
+                  onTap: () => setState(() => _showRevoked = !_showRevoked),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _showRevoked
+                              ? Icons.keyboard_arrow_up_rounded
+                              : Icons.keyboard_arrow_down_rounded,
+                          size: 16,
+                          color: p.muted,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '已撤销的历史令牌（${revokedTokens.length}）',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: p.muted,
+                            fontFeatures: AppFonts.tabular,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: widget.appState.mcpAuthService.purgeRevoked,
+                  child: const Text('清理历史记录'),
+                ),
+              ],
+            ),
+            if (_showRevoked) ...[
+              const SizedBox(height: 6),
+              for (final t in revokedTokens)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: p.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: p.edge),
+                  ),
+                  child: Row(
+                    children: [
+                      Text(
+                        t.clientName,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: p.muted,
+                          decoration: TextDecoration.lineThrough,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        t.keyPrefix,
+                        style: TextStyle(
+                          fontFamily: AppFonts.monoFamily,
+                          fontSize: 12,
+                          color: p.muted,
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        '已撤销',
+                        style: TextStyle(fontSize: 12, color: p.muted),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildApprovalsCard(
     AppPalette p,
     McpServer server,
@@ -406,7 +605,7 @@ class _McpSettingsViewState extends State<McpSettingsView> {
           if (visible.isEmpty)
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 14),
+              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 14),
               decoration: BoxDecoration(
                 color: p.surfaceSubtle,
                 borderRadius: BorderRadius.circular(10),
@@ -434,76 +633,379 @@ class _McpSettingsViewState extends State<McpSettingsView> {
       ),
     );
   }
+}
 
-  Widget _buildTokensCard(AppPalette p, List<McpClientToken> tokens) {
-    return SectionCard(
+/// 单个有效 MCP 令牌卡片：支持随时「改权限 / 查看 / 复制令牌 / 复制对话 / 撤销」与折叠连接说明。
+class _McpTokenCard extends StatefulWidget {
+  final McpClientToken token;
+  final AppState appState;
+  final String endpointUrl;
+  final VoidCallback onEdit;
+  final VoidCallback onRotate;
+  final VoidCallback onRevoke;
+  final ValueChanged<String> onToast;
+
+  const _McpTokenCard({
+    super.key,
+    required this.token,
+    required this.appState,
+    required this.endpointUrl,
+    required this.onEdit,
+    required this.onRotate,
+    required this.onRevoke,
+    required this.onToast,
+  });
+
+  @override
+  State<_McpTokenCard> createState() => _McpTokenCardState();
+}
+
+class _McpTokenCardState extends State<_McpTokenCard> {
+  String? _revealedSecret;
+  bool _loadingSecret = false;
+  bool _guideExpanded = false;
+
+  @override
+  void didUpdateWidget(covariant _McpTokenCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 若密钥被重置或摘要发生变化，自动收起旧的明文显示
+    if (oldWidget.token.keyHash != widget.token.keyHash) {
+      _revealedSecret = null;
+    }
+  }
+
+  Future<String?> _loadSecret() async {
+    if (_revealedSecret != null) return _revealedSecret;
+    setState(() => _loadingSecret = true);
+    final secret = await widget.appState.mcpAuthService
+        .readTokenSecret(widget.token.id);
+    if (!mounted) return null;
+    setState(() => _loadingSecret = false);
+    if (secret == null) {
+      widget.onToast('该令牌未保存密文，请先点击「重置密钥」');
+    }
+    return secret;
+  }
+
+  Future<void> _toggleReveal() async {
+    if (_revealedSecret != null) {
+      setState(() => _revealedSecret = null);
+      return;
+    }
+    final secret = await _loadSecret();
+    if (secret != null && mounted) {
+      setState(() => _revealedSecret = secret);
+    }
+  }
+
+  Future<void> _copyToken() async {
+    final secret = await _loadSecret();
+    if (secret == null) return;
+    await Clipboard.setData(ClipboardData(text: secret));
+    widget.onToast('已复制「${widget.token.clientName}」的完整令牌');
+  }
+
+  Future<void> _copyPrompt() async {
+    final secret = await _loadSecret();
+    if (secret == null) return;
+    final prompt = McpAuthService.buildAiConnectionPrompt(
+      endpointUrl: widget.endpointUrl,
+      plaintextKey: secret,
+      scopes: widget.token.scopes,
+      defaultDownloadDir: widget.appState.defaultDownloadDir,
+    );
+    await Clipboard.setData(ClipboardData(text: prompt));
+    widget.onToast('已复制完整 AI 接入对话说明');
+  }
+
+  Future<void> _copyJsonConfig() async {
+    final secret = await _loadSecret();
+    if (secret == null) return;
+    final jsonText = McpAuthService.buildJsonConfigSnippet(
+      endpointUrl: widget.endpointUrl,
+      tokenDisplay: secret,
+    );
+    await Clipboard.setData(ClipboardData(text: jsonText));
+    widget.onToast('已复制 MCP 客户端 JSON 配置');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final token = widget.token;
+    final badges = token.scopes.describeBadges();
+    final canReadSecret = token.hasStoredSecret;
+    final isRevealed = _revealedSecret != null;
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: p.edge),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // 标题与时间
           Row(
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '客户端令牌（Key）',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: p.ink,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      token.clientName,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: p.ink,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '不同 AI 客户端请分别生成独立 Key；服务端仅保存 SHA-256 摘要，遗失请撤销后重新签发。',
-                    style: TextStyle(fontSize: 12.5, color: p.muted),
-                  ),
-                ],
+                    const SizedBox(height: 3),
+                    Text(
+                      '生成于 ${_fmtTime(token.createdAt)}${token.lastUsedAt != null ? ' · 最近使用 ${_fmtTime(token.lastUsedAt!)}' : ' · 尚未使用'}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: p.muted,
+                        fontFeatures: AppFonts.tabular,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              const Spacer(),
-              FilledButton.icon(
-                onPressed: _openCreateKeyDialog,
-                icon: const Icon(Icons.key_rounded, size: 17),
-                label: const Text('生成新 Key'),
+              StatusPill(
+                label: '有效',
+                foreground: p.success,
+                background: p.successBg,
               ),
             ],
           ),
-          const SizedBox(height: 14),
-          if (tokens.isEmpty)
-            Container(
+          const SizedBox(height: 12),
+
+          // 操作按钮栏（改权限 / 查看 / 复制令牌 / 复制对话 / 撤销）
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _CardActionButton(
+                icon: Icons.edit_outlined,
+                label: '改权限',
+                onPressed: widget.onEdit,
+              ),
+              if (canReadSecret) ...[
+                _CardActionButton(
+                  icon: isRevealed
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                  label: isRevealed ? '隐藏' : '查看',
+                  active: isRevealed,
+                  onPressed: _loadingSecret ? null : _toggleReveal,
+                ),
+                _CardActionButton(
+                  icon: Icons.copy_rounded,
+                  label: '复制令牌',
+                  onPressed: _loadingSecret ? null : _copyToken,
+                ),
+                _CardActionButton(
+                  icon: Icons.chat_bubble_outline_rounded,
+                  label: '复制对话',
+                  tooltip: '一键复制含地址、令牌与规则的完整说明，直接发给 AI',
+                  onPressed: _loadingSecret ? null : _copyPrompt,
+                ),
+              ] else
+                _CardActionButton(
+                  icon: Icons.refresh_rounded,
+                  label: '重置密钥',
+                  active: true,
+                  tooltip: '旧版本生成的令牌未存密文，重置后可随时查看和复制',
+                  onPressed: widget.onRotate,
+                ),
+              _CardActionButton(
+                icon: Icons.delete_outline_rounded,
+                label: '撤销',
+                danger: true,
+                onPressed: widget.onRevoke,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          // 令牌展示条（默认隐藏，点击查看后展示完整明文）
+          InkWell(
+            onTap: canReadSecret ? _toggleReveal : widget.onRotate,
+            borderRadius: BorderRadius.circular(9),
+            child: Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 14),
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
               decoration: BoxDecoration(
                 color: p.surfaceSubtle,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: p.edge),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(
+                  color: isRevealed
+                      ? p.accent.withValues(alpha: 0.45)
+                      : p.edge.withValues(alpha: 0.8),
+                ),
               ),
-              child: Text(
-                '尚未签发任何 MCP 令牌。点击右上角「生成新 Key」，生成后可直接一键复制完整接入说明给 AI。',
-                style: TextStyle(fontSize: 13, color: p.muted),
+              child: isRevealed
+                  ? SelectableText(
+                      _revealedSecret!,
+                      style: TextStyle(
+                        fontFamily: AppFonts.monoFamily,
+                        fontFamilyFallback: AppFonts.monoFallback,
+                        fontSize: 12.5,
+                        color: p.ink,
+                        fontFeatures: AppFonts.tabular,
+                      ),
+                    )
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            canReadSecret
+                                ? '点击“查看”显示完整令牌（${token.keyPrefix}）'
+                                : '旧版本生成的令牌未保存密文，点击“重置密钥”即可永久支持随时查看与复制',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: canReadSecret ? p.muted : p.warn,
+                            ),
+                          ),
+                        ),
+                        if (_loadingSecret)
+                          const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                      ],
+                    ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // 权限标签行
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Icon(Icons.lock_outline_rounded, size: 14, color: p.muted),
+              const SizedBox(width: 5),
+              Text(
+                '权限',
+                style: TextStyle(fontSize: 12, color: p.muted),
               ),
-            )
-          else
-            Column(
-              children: [
-                for (var i = 0; i < tokens.length; i++) ...[
-                  if (i > 0) Divider(height: 1, color: p.edge),
-                  _TokenListRow(
-                    token: tokens[i],
-                    onRevoke: tokens[i].isActive
-                        ? () => _confirmRevoke(tokens[i])
-                        : null,
+              const SizedBox(width: 8),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if (badges.isEmpty)
+                      _ScopePill(
+                        module: '未授予任何模块',
+                        level: '',
+                        isWritable: false,
+                      )
+                    else
+                      for (final b in badges)
+                        _ScopePill(
+                          module: b.module,
+                          level: b.level,
+                          isWritable: b.isWritable,
+                        ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 10),
+          Divider(height: 1, color: p.edge.withValues(alpha: 0.7)),
+
+          // 可折叠连接说明
+          InkWell(
+            onTap: () => setState(() => _guideExpanded = !_guideExpanded),
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 2),
+              child: Row(
+                children: [
+                  Icon(Icons.auto_awesome_outlined, size: 15, color: p.muted),
+                  const SizedBox(width: 6),
+                  Text(
+                    '连接说明（可折叠）',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: p.sub,
+                    ),
+                  ),
+                  const Spacer(),
+                  Icon(
+                    _guideExpanded
+                        ? Icons.keyboard_arrow_up_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    size: 18,
+                    color: p.muted,
                   ),
                 ],
-              ],
+              ),
             ),
-          if (tokens.any((t) => t.isRevoked)) ...[
+          ),
+          if (_guideExpanded) ...[
             const SizedBox(height: 10),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: widget.appState.mcpAuthService.purgeRevoked,
-                child: const Text('清理已撤销的历史记录'),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: p.surfaceSubtle,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: p.edge),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'MCP Streamable HTTP 配置示例（支持 T3 Code / Claude / Cursor 等客户端）',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: p.sub,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    McpAuthService.buildJsonConfigSnippet(
+                      endpointUrl: widget.endpointUrl,
+                      tokenDisplay: _revealedSecret ?? '<点击上方“查看”或直接点下方复制按钮>',
+                    ),
+                    style: TextStyle(
+                      fontFamily: AppFonts.monoFamily,
+                      fontFamilyFallback: AppFonts.monoFallback,
+                      fontSize: 11.5,
+                      color: p.ink,
+                      height: 1.5,
+                    ),
+                  ),
+                  if (canReadSecret) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _copyJsonConfig,
+                          icon: const Icon(Icons.data_object_rounded, size: 15),
+                          label: const Text('复制 JSON 配置'),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: _copyPrompt,
+                          icon: const Icon(Icons.copy_all_rounded, size: 15),
+                          label: const Text('一键复制给 AI'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
               ),
             ),
           ],
@@ -512,91 +1014,120 @@ class _McpSettingsViewState extends State<McpSettingsView> {
     );
   }
 
-  Widget _buildAllowedDirsCard(AppPalette p) {
-    final dirs = widget.appState.allowedLocalDirs;
-    return SectionCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+  static String _fmtTime(DateTime dt) {
+    final l = dt.toLocal();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${l.year}/${two(l.month)}/${two(l.day)} ${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
+  }
+}
+
+class _CardActionButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String? tooltip;
+  final bool active;
+  final bool danger;
+  final VoidCallback? onPressed;
+
+  const _CardActionButton({
+    required this.icon,
+    required this.label,
+    this.tooltip,
+    this.active = false,
+    this.danger = false,
+    this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final fg = danger
+        ? p.danger
+        : (active ? p.accent : p.ink);
+    final bg = danger
+        ? p.dangerBg.withValues(alpha: 0.45)
+        : (active ? p.pale : p.surface);
+    final borderColor = danger
+        ? p.danger.withValues(alpha: 0.3)
+        : (active ? p.accent.withValues(alpha: 0.35) : p.edge);
+
+    final btn = OutlinedButton.icon(
+      onPressed: onPressed,
+      style: OutlinedButton.styleFrom(
+        foregroundColor: fg,
+        backgroundColor: bg,
+        side: BorderSide(color: borderColor),
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        textStyle: const TextStyle(
+          fontFamily: AppFonts.uiFamily,
+          fontFamilyFallback: AppFonts.uiFallback,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+      icon: Icon(icon, size: 14.5),
+      label: Text(label),
+    );
+
+    if (tooltip != null) {
+      return Tooltip(message: tooltip!, child: btn);
+    }
+    return btn;
+  }
+}
+
+class _ScopePill extends StatelessWidget {
+  final String module;
+  final String level;
+  final bool isWritable;
+
+  const _ScopePill({
+    required this.module,
+    required this.level,
+    required this.isWritable,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final bg = isWritable ? p.warnBg : p.surfaceSubtle;
+    final border = isWritable
+        ? p.warn.withValues(alpha: 0.35)
+        : p.edge;
+    final moduleColor = isWritable ? p.ink : p.sub;
+    final levelColor = isWritable ? p.warn : p.muted;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '允许 AI 读写的本机目录白名单',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: p.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'MCP 下载落地与上传源文件均限制在以下目录范围内，防止越权读写系统敏感路径。',
-                      style: TextStyle(fontSize: 12.5, color: p.muted),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              OutlinedButton.icon(
-                onPressed: _addAllowedDir,
-                icon: const Icon(Icons.add_rounded, size: 17),
-                label: const Text('添加目录'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (dirs.isEmpty)
-            Text(
-              '尚未配置目录，请在「设置」中选择默认下载目录。',
-              style: TextStyle(fontSize: 13, color: p.warn),
-            )
-          else
-            Column(
-              children: [
-                for (final dir in dirs)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: p.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(9),
-                      border: Border.all(color: p.edge),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.folder_outlined, size: 17, color: p.accent),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: SelectableText(
-                            dir,
-                            style: TextStyle(
-                              fontFamily: AppFonts.monoFamily,
-                              fontFamilyFallback: AppFonts.monoFallback,
-                              fontSize: 12.5,
-                              color: p.ink,
-                            ),
-                          ),
-                        ),
-                        if (dirs.length > 1)
-                          IconButton(
-                            tooltip: '移除目录',
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(Icons.close_rounded,
-                                size: 16, color: p.muted),
-                            onPressed: () => _removeAllowedDir(dir),
-                          ),
-                      ],
-                    ),
-                  ),
-              ],
+          Text(
+            module,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              color: moduleColor,
             ),
+          ),
+          if (level.isNotEmpty) ...[
+            const SizedBox(width: 4),
+            Text(
+              level,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: levelColor,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -720,102 +1251,43 @@ class _ApprovalRow extends StatelessWidget {
   }
 }
 
-class _TokenListRow extends StatelessWidget {
-  final McpClientToken token;
-  final VoidCallback? onRevoke;
-
-  const _TokenListRow({required this.token, this.onRevoke});
-
-  @override
-  Widget build(BuildContext context) {
-    final p = AppPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      token.clientName,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: token.isRevoked ? p.muted : p.ink,
-                        decoration: token.isRevoked
-                            ? TextDecoration.lineThrough
-                            : null,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    StatusPill(
-                      label: token.isRevoked ? '已撤销' : '有效',
-                      foreground: token.isRevoked ? p.muted : p.success,
-                      background:
-                          token.isRevoked ? p.surfaceSubtle : p.successBg,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      token.keyPrefix,
-                      style: TextStyle(
-                        fontFamily: AppFonts.monoFamily,
-                        fontSize: 12,
-                        color: p.muted,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '权限：${token.scopes.summaryTag()}  ·  创建：${_fmtTime(token.createdAt)}${token.lastUsedAt != null ? '  ·  最近使用：${_fmtTime(token.lastUsedAt!)}' : ''}',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: p.muted,
-                    fontFeatures: AppFonts.tabular,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (onRevoke != null)
-            TextButton.icon(
-              onPressed: onRevoke,
-              style: TextButton.styleFrom(foregroundColor: p.danger),
-              icon: const Icon(Icons.block_rounded, size: 16),
-              label: const Text('撤销'),
-            ),
-        ],
-      ),
-    );
-  }
-
-  static String _fmtTime(DateTime dt) {
-    final l = dt.toLocal();
-    String two(int v) => v.toString().padLeft(2, '0');
-    return '${l.year}-${two(l.month)}-${two(l.day)} ${two(l.hour)}:${two(l.minute)}';
-  }
-}
-
-/// 签发新 MCP 令牌对话框（默认只读，按模块细粒度选择权限）。
-class _CreateMcpKeyDialog extends StatefulWidget {
+/// 签发新令牌 / 修改已有令牌权限的共用对话框。
+class _McpTokenEditorDialog extends StatefulWidget {
   final AppState appState;
+  final McpClientToken? editingToken;
 
-  const _CreateMcpKeyDialog({required this.appState});
+  const _McpTokenEditorDialog({
+    required this.appState,
+    this.editingToken,
+  });
 
   @override
-  State<_CreateMcpKeyDialog> createState() => _CreateMcpKeyDialogState();
+  State<_McpTokenEditorDialog> createState() => _McpTokenEditorDialogState();
 }
 
-class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
-  final _nameCtrl = TextEditingController(text: 'T3 Code 本机助手');
-  bool _browse = true;
-  McpWriteAccess _download = McpWriteAccess.none;
-  McpWriteAccess _upload = McpWriteAccess.none;
-  McpWriteAccess _manage = McpWriteAccess.none;
-  bool _creating = false;
+class _McpTokenEditorDialogState extends State<_McpTokenEditorDialog> {
+  late final TextEditingController _nameCtrl;
+  late bool _browse;
+  late McpWriteAccess _download;
+  late McpWriteAccess _upload;
+  late McpWriteAccess _manage;
+  bool _saving = false;
+
+  bool get _isEditing => widget.editingToken != null;
+
+  @override
+  void initState() {
+    super.initState();
+    final editing = widget.editingToken;
+    _nameCtrl = TextEditingController(
+      text: editing?.clientName ?? 'T3 Code 本机助手',
+    );
+    final scopes = editing?.scopes ?? McpTokenScopes.defaultReadOnly;
+    _browse = scopes.browseReadOnly;
+    _download = scopes.download;
+    _upload = scopes.upload;
+    _manage = scopes.manage;
+  }
 
   @override
   void dispose() {
@@ -824,15 +1296,27 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
   }
 
   Future<void> _submit() async {
-    setState(() => _creating = true);
+    setState(() => _saving = true);
+    final scopes = McpTokenScopes(
+      browseReadOnly: _browse,
+      download: _download,
+      upload: _upload,
+      manage: _manage,
+    );
+
+    if (_isEditing) {
+      await widget.appState.mcpAuthService.updateToken(
+        widget.editingToken!.id,
+        clientName: _nameCtrl.text,
+        scopes: scopes,
+      );
+      if (mounted) Navigator.of(context).pop(true);
+      return;
+    }
+
     final issued = await widget.appState.mcpAuthService.issueToken(
       clientName: _nameCtrl.text,
-      scopes: McpTokenScopes(
-        browseReadOnly: _browse,
-        download: _download,
-        upload: _upload,
-        manage: _manage,
-      ),
+      scopes: scopes,
     );
     if (mounted) {
       Navigator.of(context).pop(issued);
@@ -843,7 +1327,7 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
     return AlertDialog(
-      title: const Text('生成新的 MCP 令牌'),
+      title: Text(_isEditing ? '修改令牌权限' : '生成新的 MCP 令牌'),
       content: SizedBox(
         width: 480,
         child: SingleChildScrollView(
@@ -855,14 +1339,14 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
               const SizedBox(height: 6),
               TextField(
                 controller: _nameCtrl,
-                autofocus: true,
+                autofocus: !_isEditing,
                 decoration: const InputDecoration(
                   hintText: '例如：T3 Code / Claude Desktop / 自动化脚本',
                 ),
               ),
               const SizedBox(height: 16),
               Text(
-                '模块权限（默认仅只读；不开放删除或任意命令）',
+                '模块权限（不开放云端删除或任意系统命令）',
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w600,
@@ -873,7 +1357,8 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
               SwitchListTile.adaptive(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('浏览、搜索与传输状态查询',
-                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500)),
+                    style:
+                        TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500)),
                 subtitle: Text('列出网盘目录、搜索文件、查询下载进度与已完成本地路径',
                     style: TextStyle(fontSize: 12, color: p.muted)),
                 value: _browse,
@@ -881,8 +1366,8 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
               ),
               Divider(height: 1, color: p.edge),
               _writeAccessRow(
-                title: '下载文件到本机目录',
-                subtitle: '仅允许落盘到白名单目录，不覆盖已有文件',
+                title: '下载文件到本机',
+                subtitle: '支持指定任意本机目录（默认落盘到下载目录，不覆盖已有文件）',
                 value: _download,
                 onChanged: (v) => setState(() => _download = v),
                 p: p,
@@ -890,7 +1375,7 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
               Divider(height: 1, color: p.edge),
               _writeAccessRow(
                 title: '上传本地文件与新建文件夹',
-                subtitle: '仅允许读取白名单目录中的本地文件上传',
+                subtitle: '允许上传本机已有文件到网盘并在云端新建目录',
                 value: _upload,
                 onChanged: (v) => setState(() => _upload = v),
                 p: p,
@@ -909,12 +1394,12 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _creating ? null : () => Navigator.pop(context),
+          onPressed: _saving ? null : () => Navigator.pop(context),
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: _creating ? null : _submit,
-          child: const Text('生成 Key'),
+          onPressed: _saving ? null : _submit,
+          child: Text(_isEditing ? '保存权限' : '生成令牌'),
         ),
       ],
     );
@@ -974,23 +1459,25 @@ class _CreateMcpKeyDialogState extends State<_CreateMcpKeyDialog> {
   }
 }
 
-/// 一次性明文展示与「一键复制给 AI」对话框（关闭后不再保留明文）。
-class _RevealMcpKeyDialog extends StatefulWidget {
+/// 令牌签发 / 重置成功后的快捷复制对话框（后续仍可随时在卡片中查看或复制）。
+class _IssuedMcpTokenDialog extends StatefulWidget {
   final IssuedMcpToken issued;
   final String endpointUrl;
-  final List<String> allowedLocalDirs;
+  final String defaultDownloadDir;
+  final bool isRotated;
 
-  const _RevealMcpKeyDialog({
+  const _IssuedMcpTokenDialog({
     required this.issued,
     required this.endpointUrl,
-    required this.allowedLocalDirs,
+    required this.defaultDownloadDir,
+    this.isRotated = false,
   });
 
   @override
-  State<_RevealMcpKeyDialog> createState() => _RevealMcpKeyDialogState();
+  State<_IssuedMcpTokenDialog> createState() => _IssuedMcpTokenDialogState();
 }
 
-class _RevealMcpKeyDialogState extends State<_RevealMcpKeyDialog> {
+class _IssuedMcpTokenDialogState extends State<_IssuedMcpTokenDialog> {
   bool _copiedFull = false;
   bool _copiedKey = false;
 
@@ -998,14 +1485,14 @@ class _RevealMcpKeyDialogState extends State<_RevealMcpKeyDialog> {
         endpointUrl: widget.endpointUrl,
         plaintextKey: widget.issued.plaintextKey,
         scopes: widget.issued.record.scopes,
-        allowedLocalDirs: widget.allowedLocalDirs,
+        defaultDownloadDir: widget.defaultDownloadDir,
       );
 
   @override
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
     return AlertDialog(
-      title: const Text('MCP 令牌已生成（仅显示一次）'),
+      title: Text(widget.isRotated ? '令牌密钥已重置' : 'MCP 令牌已生成'),
       content: SizedBox(
         width: 560,
         child: SingleChildScrollView(
@@ -1016,25 +1503,26 @@ class _RevealMcpKeyDialogState extends State<_RevealMcpKeyDialog> {
               Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: p.warnBg,
+                  color: p.successBg,
                   borderRadius: BorderRadius.circular(9),
                 ),
                 child: Row(
                   children: [
-                    Icon(Icons.shield_outlined, size: 18, color: p.warn),
+                    Icon(Icons.verified_user_outlined,
+                        size: 18, color: p.success),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '服务端仅保留哈希摘要，关闭本窗口后将无法再次查看明文。请直接点击「一键复制给 AI」发给你信任的本机客户端。',
-                        style: TextStyle(fontSize: 12.5, color: p.ink, height: 1.45),
+                        '令牌已通过 Windows DPAPI 加密保存。后续进入「MCP 服务」页面可随时点击「查看」「复制令牌」或「复制对话」，无需重新生成。',
+                        style:
+                            TextStyle(fontSize: 12.5, color: p.ink, height: 1.45),
                       ),
                     ),
                   ],
                 ),
               ),
               const SizedBox(height: 14),
-              Text('本次生成的独立 Key',
-                  style: TextStyle(fontSize: 12, color: p.muted)),
+              Text('完整令牌', style: TextStyle(fontSize: 12, color: p.muted)),
               const SizedBox(height: 6),
               Container(
                 width: double.infinity,
@@ -1091,7 +1579,7 @@ class _RevealMcpKeyDialogState extends State<_RevealMcpKeyDialog> {
           },
           icon: Icon(_copiedKey ? Icons.check_rounded : Icons.key_rounded,
               size: 16),
-          label: Text(_copiedKey ? '已复制 Key' : '仅复制 Key'),
+          label: Text(_copiedKey ? '已复制令牌' : '仅复制令牌'),
         ),
         FilledButton.icon(
           onPressed: () {
@@ -1100,11 +1588,11 @@ class _RevealMcpKeyDialogState extends State<_RevealMcpKeyDialog> {
           },
           icon: Icon(_copiedFull ? Icons.check_rounded : Icons.copy_all_rounded,
               size: 17),
-          label: Text(_copiedFull ? '已复制完整接入说明' : '一键复制给 AI'),
+          label: Text(_copiedFull ? '已复制接入对话' : '一键复制给 AI'),
         ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('关闭并隐藏明文'),
+          child: const Text('完成'),
         ),
       ],
     );

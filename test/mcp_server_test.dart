@@ -11,6 +11,7 @@ import 'package:pi_pan/core/models/cloud_file.dart';
 import 'package:pi_pan/core/providers/cloud_provider.dart';
 import 'package:pi_pan/core/state/download_manager.dart';
 import 'package:pi_pan/core/state/upload_manager.dart';
+import 'package:pi_pan/core/storage/token_store.dart';
 
 class _TestCloudProvider implements CloudProvider {
   final List<String> createdFolders = [];
@@ -107,13 +108,10 @@ class _TestFacade implements McpDriveFacade {
   final UploadManager uploadManager = UploadManager();
   @override
   final String defaultDownloadDir;
-  @override
-  final List<String> allowedLocalDirs;
 
   _TestFacade({
     required this.provider,
     required this.defaultDownloadDir,
-    required this.allowedLocalDirs,
   });
 
   @override
@@ -139,9 +137,10 @@ class _TestFacade implements McpDriveFacade {
 
 void main() {
   late Directory tempDir;
-  late Directory allowedDir;
-  late Directory outsideDir;
+  late Directory downloadDir;
+  late Directory customDir;
   late FileMcpTokenRepository tokenRepo;
+  late MemoryTokenStoreBackend secretBackend;
   late McpAuthService authService;
   late _TestCloudProvider cloudProvider;
   late _TestFacade facade;
@@ -164,20 +163,23 @@ void main() {
 
   setUp(() async {
     tempDir = await Directory.systemTemp.createTemp('pidrive_mcp_test_');
-    allowedDir =
-        await Directory('${tempDir.path}${Platform.pathSeparator}allowed')
+    downloadDir =
+        await Directory('${tempDir.path}${Platform.pathSeparator}downloads')
             .create(recursive: true);
-    outsideDir =
-        await Directory('${tempDir.path}${Platform.pathSeparator}outside')
+    customDir =
+        await Directory('${tempDir.path}${Platform.pathSeparator}custom_folder')
             .create(recursive: true);
     tokenRepo = FileMcpTokenRepository(dirResolver: () async => tempDir);
-    authService = McpAuthService(repository: tokenRepo);
+    secretBackend = MemoryTokenStoreBackend();
+    authService = McpAuthService(
+      repository: tokenRepo,
+      secretBackend: secretBackend,
+    );
     await authService.load();
     cloudProvider = _TestCloudProvider();
     facade = _TestFacade(
       provider: cloudProvider,
-      defaultDownloadDir: allowedDir.path,
-      allowedLocalDirs: [allowedDir.path],
+      defaultDownloadDir: downloadDir.path,
     );
     server = McpServer(authService: authService, facade: facade);
     final started = await server.start(port: 0);
@@ -196,7 +198,7 @@ void main() {
     }
   });
 
-  test('握手、只读越权被拒、Key 仅存摘要、撤销立即生效、接入说明完整', () async {
+  test('握手、只读越权被拒、Key 仅存摘要且密文可随时读回、改权限与撤销立即生效', () async {
     // /healthz 可访问
     final health = await http.get(Uri.parse(server.healthUrl));
     expect(health.statusCode, 200);
@@ -212,24 +214,30 @@ void main() {
       scopes: McpTokenScopes.defaultReadOnly,
     );
 
-    // 确认落盘文件中不包含明文 Key
+    // 确认落盘 JSON 文件中不包含明文 Key，但可通过加密存储读回用于界面查看/复制
     final storedRaw = await File(
       '${tempDir.path}${Platform.pathSeparator}mcp_tokens.json',
     ).readAsString();
     expect(storedRaw.contains(issued.plaintextKey), isFalse);
     expect(storedRaw.contains(issued.record.keyHash), isTrue);
+    expect(issued.record.hasStoredSecret, isTrue);
+    expect(
+      await authService.readTokenSecret(issued.record.id),
+      issued.plaintextKey,
+    );
 
-    // 验证一键复制给 AI 的完整模板
+    // 验证一键复制给 AI 的完整模板（不含白名单字样）
     final prompt = McpAuthService.buildAiConnectionPrompt(
       endpointUrl: server.endpointUrl,
       plaintextKey: issued.plaintextKey,
       scopes: issued.record.scopes,
-      allowedLocalDirs: [allowedDir.path],
+      defaultDownloadDir: downloadDir.path,
     );
     expect(prompt.contains(server.endpointUrl), isTrue);
     expect(prompt.contains(issued.plaintextKey), isTrue);
     expect(prompt.contains('2025-11-25'), isTrue);
     expect(prompt.contains('notifications/initialized'), isTrue);
+    expect(prompt.contains('白名单'), isFalse);
 
     // initialize 握手
     final initResp = await rpcPost(
@@ -286,16 +294,54 @@ void main() {
     expect(deniedResult['isError'], isTrue);
     expect(deniedResult['content'][0]['text'].toString(), contains('未授权'));
 
-    // 撤销后立即失效（401）
+    // 在线改权限（无需重新生成 Key）：新增下载权限立即出现在 tools/list
+    await authService.updateToken(
+      issued.record.id,
+      scopes: const McpTokenScopes(
+        browseReadOnly: true,
+        download: McpWriteAccess.allowDirect,
+      ),
+    );
+    final listAfterEdit = await rpcPost(
+      {'jsonrpc': '2.0', 'id': 31, 'method': 'tools/list'},
+      bearer: issued.plaintextKey,
+    );
+    final toolsAfterEdit =
+        (jsonDecode(listAfterEdit.body)['result']['tools'] as List)
+            .map((e) => e['name'].toString())
+            .toSet();
+    expect(toolsAfterEdit.contains('start_download'), isTrue);
+
+    // 重置密钥：旧密钥立即失效，新密钥立即生效且可读回
+    final rotated = await authService.rotateTokenSecret(issued.record.id);
+    expect(rotated, isNotNull);
+    expect(rotated!.plaintextKey, isNot(issued.plaintextKey));
+    final oldAfterRotate = await rpcPost(
+      {'jsonrpc': '2.0', 'id': 32, 'method': 'ping'},
+      bearer: issued.plaintextKey,
+    );
+    expect(oldAfterRotate.statusCode, 401);
+    final newAfterRotate = await rpcPost(
+      {'jsonrpc': '2.0', 'id': 33, 'method': 'ping'},
+      bearer: rotated.plaintextKey,
+    );
+    expect(newAfterRotate.statusCode, 200);
+    expect(
+      await authService.readTokenSecret(issued.record.id),
+      rotated.plaintextKey,
+    );
+
+    // 撤销后立即失效（401）且本机加密密文同步删除
     await authService.revokeToken(issued.record.id);
+    expect(await authService.readTokenSecret(issued.record.id), isNull);
     final afterRevoke = await rpcPost(
       {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/list'},
-      bearer: issued.plaintextKey,
+      bearer: rotated.plaintextKey,
     );
     expect(afterRevoke.statusCode, 401);
   });
 
-  test('写入需确认：确认前不落盘，确认后执行下载并可通过 get_transfer 拿到完整路径', () async {
+  test('写入需确认：支持任意本机下载目录，确认前不落盘，确认后执行并拿到完整路径', () async {
     final issued = await authService.issueToken(
       clientName: '审批流客户端',
       scopes: const McpTokenScopes(
@@ -305,7 +351,7 @@ void main() {
       ),
     );
 
-    // 调用 start_download → 仅进入 pending 预览，未创建下载任务
+    // 指定任意本机目录（无白名单限制）调用 start_download → 进入 pending 预览
     final callResp = await rpcPost(
       {
         'jsonrpc': '2.0',
@@ -313,7 +359,10 @@ void main() {
         'method': 'tools/call',
         'params': {
           'name': 'start_download',
-          'arguments': {'remote_path': '/docs/spec.txt'},
+          'arguments': {
+            'remote_path': '/docs/spec.txt',
+            'local_dir': customDir.path,
+          },
         },
       },
       bearer: issued.plaintextKey,
@@ -322,24 +371,6 @@ void main() {
     expect(structured['status'], 'pending');
     final approvalId = structured['approval_id'] as String;
     expect(facade.downloadManager.tasks, isEmpty);
-
-    // 白名单外路径在预检阶段直接被拒绝
-    final escapeResp = await rpcPost(
-      {
-        'jsonrpc': '2.0',
-        'id': 11,
-        'method': 'tools/call',
-        'params': {
-          'name': 'start_download',
-          'arguments': {
-            'remote_path': '/docs/spec.txt',
-            'local_dir': outsideDir.path,
-          },
-        },
-      },
-      bearer: issued.plaintextKey,
-    );
-    expect(jsonDecode(escapeResp.body)['result']['isError'], isTrue);
 
     // 模拟用户在设置页确认
     await server.approveRequest(approvalId);
@@ -386,14 +417,13 @@ void main() {
     expect(transfer?['status'], 'done');
     final localPath = transfer?['local_path'] as String?;
     expect(localPath, isNotNull);
-    expect(await File(localPath!).readAsString(), 'hello-mcp-dl');
+    expect(localPath!.startsWith(customDir.path), isTrue);
+    expect(await File(localPath).readAsString(), 'hello-mcp-dl');
   });
 
-  test('显式授权直接执行时支持本机白名单上传与创建目录，拒绝路径穿越', () async {
-    final allowedFile = File('${allowedDir.path}${Platform.pathSeparator}up.txt');
-    await allowedFile.writeAsString('upload-payload');
-    final secretFile = File('${outsideDir.path}${Platform.pathSeparator}secret.txt');
-    await secretFile.writeAsString('do-not-read');
+  test('显式授权直接执行时支持任意已存在本机文件上传，拒绝不存在或目录路径', () async {
+    final anyLocalFile = File('${customDir.path}${Platform.pathSeparator}up.txt');
+    await anyLocalFile.writeAsString('upload-payload');
 
     final issued = await authService.issueToken(
       clientName: '直执助手',
@@ -403,24 +433,22 @@ void main() {
       ),
     );
 
-    // 尝试用 .. 穿越到 outsideDir 必须被拒
-    final traversalPath =
-        '${allowedDir.path}${Platform.pathSeparator}..${Platform.pathSeparator}outside${Platform.pathSeparator}secret.txt';
-    final denied = await rpcPost(
+    // 传入目录而非文件时拒绝
+    final dirDenied = await rpcPost(
       {
         'jsonrpc': '2.0',
         'id': 20,
         'method': 'tools/call',
         'params': {
           'name': 'start_upload',
-          'arguments': {'local_path': traversalPath, 'remote_dir': '/'},
+          'arguments': {'local_path': customDir.path, 'remote_dir': '/'},
         },
       },
       bearer: issued.plaintextKey,
     );
-    expect(jsonDecode(denied.body)['result']['isError'], isTrue);
+    expect(jsonDecode(dirDenied.body)['result']['isError'], isTrue);
 
-    // 白名单内文件上传成功
+    // 任意已存在的本机文件上传成功（无白名单阻拦）
     final okUpload = await rpcPost(
       {
         'jsonrpc': '2.0',
@@ -428,7 +456,7 @@ void main() {
         'method': 'tools/call',
         'params': {
           'name': 'start_upload',
-          'arguments': {'local_path': allowedFile.path, 'remote_dir': '/AI'},
+          'arguments': {'local_path': anyLocalFile.path, 'remote_dir': '/AI'},
         },
       },
       bearer: issued.plaintextKey,
@@ -436,6 +464,6 @@ void main() {
     final upData = jsonDecode(okUpload.body)['result']['structuredContent'];
     expect(upData['status'], 'queued');
     await Future<void>.delayed(const Duration(milliseconds: 80));
-    expect(cloudProvider.uploadedLocalPaths, contains(allowedFile.path));
+    expect(cloudProvider.uploadedLocalPaths, contains(anyLocalFile.path));
   });
 }

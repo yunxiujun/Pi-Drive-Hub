@@ -5,12 +5,13 @@ library;
 
 import 'package:flutter/material.dart';
 
-/// 桌面字体族（Windows 11 原生可变字体 + 完整多字重雅黑 + 等宽代码字体）。
+/// 桌面字体族（离线内置 Inter 400–700 西文/数字 + MiSans Regular 中文 + Consolas 等宽）。
 class AppFonts {
   AppFonts._();
 
-  static const String uiFamily = 'Segoe UI Variable';
+  static const String uiFamily = 'Inter';
   static const List<String> uiFallback = [
+    'MiSans',
     'Segoe UI',
     'Microsoft YaHei UI',
     'PingFang SC',
@@ -19,6 +20,7 @@ class AppFonts {
 
   static const String monoFamily = 'Consolas';
   static const List<String> monoFallback = [
+    'MiSans',
     'Cascadia Mono',
     'Microsoft YaHei UI',
   ];
@@ -126,12 +128,12 @@ class AppPalette extends ThemeExtension<AppPalette> {
     sidebarHover: Color(0xFFEAF0F8),
     sidebarSelectedBg: Color(0xFFDFEAFF),
     sidebarSelectedText: Color(0xFF194FAE),
-    ink: Color(0xFF1B2029),
+    ink: Color(0xFF182E46),
     sub: Color(0xFF455E78),
-    muted: Color(0xFF566170),
-    edge: Color(0xFFDFE3E9),
-    accent: Color(0xFF2157BC),
-    accentHover: Color(0xFF19469B),
+    muted: Color(0xFF536981),
+    edge: Color(0xFFE0E6EF),
+    accent: Color(0xFF2259C9),
+    accentHover: Color(0xFF194DB6),
     pale: Color(0xFFEEF4FF),
     glass: Color(0xD9FFFFFF),
     glint: Color(0xC2FFFFFF),
@@ -340,7 +342,7 @@ class AppTheme {
         fontFamily: AppFonts.uiFamily,
         fontFamilyFallback: AppFonts.uiFallback,
         fontSize: 14,
-        height: 21 / 14,
+        height: 1.52,
         fontWeight: FontWeight.w400,
         color: p.ink,
       ),
@@ -369,6 +371,12 @@ class AppTheme {
       fontFamily: AppFonts.uiFamily,
       fontFamilyFallback: AppFonts.uiFallback,
       textTheme: baseText,
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: p.accent,
+        selectionColor:
+            isDark ? p.accent.withValues(alpha: 0.34) : const Color(0xFFD0E2FF),
+        selectionHandleColor: p.accent,
+      ),
       scaffoldBackgroundColor: p.paper,
       dividerColor: p.edge,
       dividerTheme: DividerThemeData(

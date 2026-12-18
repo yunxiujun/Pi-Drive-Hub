@@ -1,10 +1,15 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:pi_pan/core/models/cloud_account.dart';
 import 'package:pi_pan/core/models/cloud_file.dart';
 import 'package:pi_pan/core/providers/cloud_provider.dart';
 import 'package:pi_pan/core/state/download_manager.dart';
+import 'package:pi_pan/core/storage/token_store.dart';
+import 'package:pi_pan/providers/quark/quark_api.dart';
+import 'package:pi_pan/providers/quark/quark_auth.dart';
 
 class _MockDownloadProvider implements CloudProvider {
   bool failOnce = false;
@@ -160,4 +165,88 @@ void main() {
     expect(await File(task.localPath).readAsBytes(), provider.payload);
     manager.dispose();
   });
+
+  test('夸克 CDN 对小文件/JSON 忽略 Range 返回 HTTP 200 时正常完整落盘且携带 Accept-Encoding: identity',
+      () async {
+    final payload = utf8.encode('{"workflow":"抠图流最佳方案","ok":true}');
+    final seenAcceptEncodings = <String?>[];
+
+    final mockClient = _FakeQuarkHttpClient((req) async {
+      if (req.url.path.endsWith('/file/download')) {
+        return http.StreamedResponse(
+          Stream.value(utf8.encode(jsonEncode({
+            'code': 0,
+            'data': [
+              {'download_url': 'https://dl-cdn.example.com/file/workflow.json'}
+            ],
+          }))),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      seenAcceptEncodings.add(req.headers['Accept-Encoding']);
+      // 模拟夸克 CDN 对 .json 请求忽略 Range 直接返回 200 完整文件
+      return http.StreamedResponse(
+        Stream.value(payload),
+        200,
+        contentLength: payload.length,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+
+    final auth = QuarkAuthProvider(
+      store: TokenStore(backend: MemoryTokenStoreBackend()),
+    );
+    final api = QuarkApi(auth: auth, client: mockClient);
+    final outPath = '${tempDir.path}${Platform.pathSeparator}workflow.json';
+
+    await api.download('fid_json_1', outPath);
+
+    expect(await File(outPath).readAsBytes(), payload);
+    expect(seenAcceptEncodings, isNotEmpty);
+    expect(seenAcceptEncodings.every((v) => v == 'identity'), isTrue);
+  });
+
+  test('夸克 0 字节空文件（探测返回 416 bytes */0）可正常创建空文件', () async {
+    final mockClient = _FakeQuarkHttpClient((req) async {
+      if (req.url.path.endsWith('/file/download')) {
+        return http.StreamedResponse(
+          Stream.value(utf8.encode(jsonEncode({
+            'code': 0,
+            'data': [
+              {'download_url': 'https://dl-cdn.example.com/file/empty.txt'}
+            ],
+          }))),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      return http.StreamedResponse(
+        const Stream.empty(),
+        416,
+        headers: {'content-range': 'bytes */0'},
+      );
+    });
+
+    final auth = QuarkAuthProvider(
+      store: TokenStore(backend: MemoryTokenStoreBackend()),
+    );
+    final api = QuarkApi(auth: auth, client: mockClient);
+    final outPath = '${tempDir.path}${Platform.pathSeparator}empty.txt';
+
+    await api.download('fid_empty_1', outPath);
+
+    expect(await File(outPath).exists(), isTrue);
+    expect(await File(outPath).length(), 0);
+  });
+}
+
+class _FakeQuarkHttpClient extends http.BaseClient {
+  final Future<http.StreamedResponse> Function(http.BaseRequest req) _handler;
+
+  _FakeQuarkHttpClient(this._handler);
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _handler(request);
 }

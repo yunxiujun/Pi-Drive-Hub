@@ -83,9 +83,6 @@ class AppSettings {
   /// MCP 本地回环监听端口（固定绑定 127.0.0.1）。
   final int mcpPort;
 
-  /// 允许 AI 通过 MCP 读写的本地白名单目录（空则自动回退到默认下载目录）。
-  final List<String> mcpAllowedLocalDirs;
-
   const AppSettings({
     this.lastProviderId,
     this.explicitlyLoggedOut = false,
@@ -95,7 +92,6 @@ class AppSettings {
     this.closeToTray = false,
     this.mcpEnabled = false,
     this.mcpPort = 18923,
-    this.mcpAllowedLocalDirs = const [],
   });
 
   static const Object _unset = Object();
@@ -109,7 +105,6 @@ class AppSettings {
     bool? closeToTray,
     bool? mcpEnabled,
     int? mcpPort,
-    List<String>? mcpAllowedLocalDirs,
   }) {
     return AppSettings(
       lastProviderId: identical(lastProviderId, _unset)
@@ -122,14 +117,7 @@ class AppSettings {
       closeToTray: closeToTray ?? this.closeToTray,
       mcpEnabled: mcpEnabled ?? this.mcpEnabled,
       mcpPort: mcpPort ?? this.mcpPort,
-      mcpAllowedLocalDirs: mcpAllowedLocalDirs ?? this.mcpAllowedLocalDirs,
     );
-  }
-
-  List<String> get effectiveAllowedDirs {
-    if (mcpAllowedLocalDirs.isNotEmpty) return mcpAllowedLocalDirs;
-    if (defaultDownloadDir.isNotEmpty) return [defaultDownloadDir];
-    return const [];
   }
 
   Map<String, dynamic> toJson() => {
@@ -141,7 +129,6 @@ class AppSettings {
         'closeToTray': closeToTray,
         'mcpEnabled': mcpEnabled,
         'mcpPort': mcpPort,
-        'mcpAllowedLocalDirs': mcpAllowedLocalDirs,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -151,11 +138,6 @@ class AppSettings {
       orElse: () => AppThemePreference.system,
     );
     final port = (json['mcpPort'] as num?)?.toInt() ?? 18923;
-    final dirs = (json['mcpAllowedLocalDirs'] as List?)
-            ?.map((e) => e.toString())
-            .where((e) => e.trim().isNotEmpty)
-            .toList() ??
-        const <String>[];
     return AppSettings(
       lastProviderId: json['lastProviderId'] as String?,
       explicitlyLoggedOut: json['explicitlyLoggedOut'] == true,
@@ -165,7 +147,6 @@ class AppSettings {
       closeToTray: json['closeToTray'] == true,
       mcpEnabled: json['mcpEnabled'] == true,
       mcpPort: (port >= 1024 && port <= 65535) ? port : 18923,
-      mcpAllowedLocalDirs: dirs,
     );
   }
 }

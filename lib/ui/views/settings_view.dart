@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/state/app_state.dart';
 import '../../core/storage/app_settings_store.dart';
@@ -259,7 +260,7 @@ class SettingsView extends StatelessWidget {
                                       Text(
                                         appState.mcpServer.isRunning
                                             ? '运行中：${appState.mcpServer.endpointUrl}'
-                                            : '未启用 · 前往管理令牌、白名单与写入审批',
+                                            : '未启用 · 前往管理令牌、权限与写入审批',
                                         style: TextStyle(
                                             fontSize: 12, color: p.muted),
                                       ),
@@ -310,19 +311,8 @@ class SettingsView extends StatelessWidget {
                       ),
                       const SizedBox(height: 14),
 
-                      // 5. 字体与版本信息
-                      SectionCard(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 18, vertical: 14),
-                        child: Text(
-                          'PI 网盘（个人定制分支） · 基于 Adobiz/Pi-Drive-Hub 1.0.1 · 界面使用 Windows 原生 Segoe UI Variable 与 Microsoft YaHei UI 多字重排版，数字与速率启用等宽对齐。',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: p.muted,
-                            height: 1.5,
-                          ),
-                        ),
-                      ),
+                      // 5. 界面字体与版本信息
+                      _FontLicenseCard(palette: p),
                     ],
                   ),
                 ),
@@ -392,6 +382,114 @@ class SettingsView extends StatelessWidget {
               onPressed: () => appState.logout(providerId: id),
               child: const Text('退出此账号'),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FontLicenseCard extends StatefulWidget {
+  final AppPalette palette;
+
+  const _FontLicenseCard({required this.palette});
+
+  @override
+  State<_FontLicenseCard> createState() => _FontLicenseCardState();
+}
+
+class _FontLicenseCardState extends State<_FontLicenseCard> {
+  bool _expanded = false;
+  String? _oflText;
+
+  Future<void> _toggle() async {
+    final next = !_expanded;
+    setState(() => _expanded = next);
+    if (next && _oflText == null) {
+      try {
+        final raw = await rootBundle.loadString('assets/fonts/Inter-OFL.txt');
+        if (mounted) {
+          setState(() => _oflText = raw);
+        }
+      } catch (_) {
+        if (mounted) {
+          setState(() => _oflText = 'SIL Open Font License 1.1 (Inter Variable)');
+        }
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    return SectionCard(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '界面字体 · MiSans 与 Inter',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: p.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      'PI 网盘 v1.1.1-fork · 西文与数字使用离线内置 Inter（400–700，支持等宽数字 tabular-nums），中文使用小米 MiSans Regular 4.003。',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: p.muted,
+                        height: 1.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton.icon(
+                onPressed: _toggle,
+                icon: Icon(
+                  _expanded
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
+                  size: 16,
+                ),
+                label: Text(_expanded ? '收起许可' : '字体许可'),
+              ),
+            ],
+          ),
+          if (_expanded) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              constraints: const BoxConstraints(maxHeight: 200),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: p.surfaceSubtle,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: p.edge),
+              ),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  _oflText ?? '正在加载许可文本…',
+                  style: TextStyle(
+                    fontFamily: AppFonts.monoFamily,
+                    fontFamilyFallback: AppFonts.monoFallback,
+                    fontSize: 11.5,
+                    color: p.muted,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

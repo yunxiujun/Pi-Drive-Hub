@@ -279,10 +279,11 @@ class QuarkApi {
       final blockStart = index * chunkSize;
       return sum + min(chunkSize, total - blockStart);
     });
+    var finalTotal = total;
     var start = 0;
     try {
       await raf.truncate(total);
-      onProgress?.call(received, total);
+      onProgress?.call(received, finalTotal);
       while (true) {
         if (isCanceled?.call() ?? false) throw QuarkApiException(-3, '下载已取消');
         if (start >= total) break;
@@ -294,19 +295,30 @@ class QuarkApi {
         }
         final end = min(start + chunkSize - 1, total - 1);
         final completedBeforeChunk = received;
-        uri = await _downloadChunkWithRetry(
+        final result = await _downloadChunkWithRetry(
           fid: fid,
           uri: uri,
           raf: raf,
           start: start,
           end: end,
+          total: total,
           completedBeforeChunk: completedBeforeChunk,
           isCanceled: isCanceled,
           onProgress: (value) {
             received = value;
-            onProgress?.call(received, total);
+            onProgress?.call(received, finalTotal);
           },
         );
+        uri = result.uri;
+        if (result.downloadedFullFile) {
+          finalTotal = result.totalBytes;
+          received = result.totalBytes;
+          for (var i = 0; i < blockCount; i++) {
+            doneBlocks.add(i);
+          }
+          onBlocks?.call(received, doneBlocks);
+          break;
+        }
         doneBlocks.add(blockIndex);
         onBlocks?.call(received, doneBlocks);
         start = end + 1;
@@ -315,7 +327,7 @@ class QuarkApi {
     } finally {
       await raf.close();
     }
-    onProgress?.call(received, total);
+    onProgress?.call(received, finalTotal);
   }
 
   Map<String, String> _downloadHeaders(Uri uri, String range) {
@@ -323,6 +335,8 @@ class QuarkApi {
     return {
       'User-Agent': QuarkConfig.ua,
       'Referer': '${QuarkConfig.homeBase}/',
+      // 禁用透明 gzip 压缩，防止 CDN 对 .json/.txt 等文本文件忽略 Range 或造成字节长度错位
+      'Accept-Encoding': 'identity',
       if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
       'Range': range,
     };
@@ -340,8 +354,18 @@ class QuarkApi {
           return int.tryParse(contentRange!.substring(slash + 1));
         }
       }
-      // 少数 CDN 会忽略 Range 并返回 200，此时 Content-Length 是完整文件大小。
-      if (resp.statusCode == 200) return resp.contentLength;
+      // 少数 CDN（如文本/小文件）会忽略 Range 并返回 200，此时 Content-Length 是完整文件大小。
+      if (resp.statusCode == 200) {
+        final len = resp.contentLength;
+        if (len != null && len >= 0) return len;
+      }
+      // 0 字节空文件请求 bytes=0-0 会返回 416 + Content-Range: bytes */0
+      if (resp.statusCode == 416) {
+        final contentRange = resp.headers['content-range'] ?? '';
+        if (contentRange.trim().endsWith('/0')) {
+          return 0;
+        }
+      }
       throw QuarkApiException(
         resp.statusCode,
         '获取下载文件大小失败 HTTP ${resp.statusCode}',
@@ -376,12 +400,14 @@ class QuarkApi {
     throw QuarkApiException(-1, '获取下载信息重试 $maxAttempts 次仍失败: $lastError');
   }
 
-  Future<Uri> _downloadChunkWithRetry({
+  Future<({Uri uri, bool downloadedFullFile, int totalBytes})>
+      _downloadChunkWithRetry({
     required String fid,
     required Uri uri,
     required RandomAccessFile raf,
     required int start,
     required int end,
+    required int total,
     required int completedBeforeChunk,
     required bool Function()? isCanceled,
     required void Function(int) onProgress,
@@ -409,6 +435,61 @@ class QuarkApi {
         final resp = await _client
             .send(req)
             .timeout(const Duration(seconds: 60));
+
+        // 情况 1：CDN 忽略 Range 直接返回 200 OK（常见于小文件、.json/.txt 文本文件或全范围请求）
+        if (resp.statusCode == 200) {
+          final declaredLength = resp.contentLength;
+          if (total > 0 &&
+              declaredLength != null &&
+              declaredLength >= 0 &&
+              declaredLength != total) {
+            await resp.stream.drain<void>();
+            throw QuarkApiException(
+              -1,
+              '完整响应长度与预期不符 @ $start: $declaredLength/$total',
+            );
+          }
+
+          var written = 0;
+          await raf.setPosition(0);
+          await for (final chunk in resp.stream.timeout(
+            const Duration(seconds: 60),
+          )) {
+            if (isCanceled?.call() ?? false) {
+              throw QuarkApiException(-3, '下载已取消');
+            }
+            if (total > 0 &&
+                declaredLength == null &&
+                written + chunk.length > total) {
+              throw QuarkApiException(-1, '完整响应超出预期大小 @ $start');
+            }
+            await raf.writeFrom(chunk);
+            written += chunk.length;
+            onProgress(written);
+          }
+          if (declaredLength != null &&
+              declaredLength >= 0 &&
+              written != declaredLength) {
+            throw QuarkApiException(
+              -1,
+              '完整响应数据不完整: $written/$declaredLength',
+            );
+          }
+          if (total > 0 && declaredLength == null && written != total) {
+            throw QuarkApiException(
+              -1,
+              '完整响应大小与探测值不符: $written/$total',
+            );
+          }
+          await raf.truncate(written);
+          return (
+            uri: currentUri,
+            downloadedFullFile: true,
+            totalBytes: written,
+          );
+        }
+
+        // 情况 2：标准 206 Partial Content 分片响应
         if (resp.statusCode != 206) {
           await resp.stream.drain<void>();
           throw QuarkApiException(
@@ -449,7 +530,11 @@ class QuarkApi {
             '分片数据不完整 @ $start: $chunkBytes/$expectedBytes',
           );
         }
-        return currentUri;
+        return (
+          uri: currentUri,
+          downloadedFullFile: false,
+          totalBytes: total,
+        );
       } catch (e) {
         if (e is QuarkApiException && e.code == -3) rethrow;
         lastError = e;

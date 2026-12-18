@@ -297,12 +297,14 @@ class Pan123Api {
     int size,
     int type,
     String localPath, {
+    String? remoteFileName,
     void Function(int, int?)? onProgress,
     bool Function()? isCanceled,
     Set<int>? completedBlocks,
     void Function(int, Set<int>)? onBlocks,
   }) async {
-    final fileName = localPath.split('/').last;
+    final segs = localPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    final fileName = remoteFileName ?? (segs.isEmpty ? localPath : segs.last);
     var url = await getDownloadUrl(fileId, etag, s3KeyFlag, size, type, fileName);
 
     // 最终下载地址可能还有一次重定向：禁用自动跟随，手动处理 302/210
@@ -345,8 +347,12 @@ class Pan123Api {
       // 200：真正下载（分片式断点续传，1MB/块 + RandomAccessFile 定位写）
       final total = streamed.contentLength;
       final doneBlocks = completedBlocks ?? <int>{};
+      if (!file.existsSync()) {
+        doneBlocks.clear();
+        await file.create(recursive: true);
+      }
       final raf = await file.open(
-        mode: doneBlocks.isEmpty ? FileMode.write : FileMode.writeOnlyAppend,
+        mode: doneBlocks.isEmpty ? FileMode.write : FileMode.writeOnly,
       );
       var received = 0;
       try {
@@ -413,7 +419,8 @@ class Pan123Api {
   }) async {
     final file = File(localPath);
     final size = await file.length();
-    final fileName = file.uri.pathSegments.last;
+    final segs = localPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    final fileName = segs.isEmpty ? file.uri.pathSegments.last : segs.last;
     // 计算 MD5（秒传检测）
     final md5hex = await _fileMd5(file);
 
@@ -470,7 +477,7 @@ class Pan123Api {
         // key 可能是 int 或 String，都尝试
         final url = (presigned['$i'] ?? presigned[i])?.toString();
         if (url == null || url.isEmpty) {
-          throw Pan123ApiException(-1, '分片 $i 预签名 URL 为空: $presigned');
+          throw Pan123ApiException(-1, '分片 $i 预签名地址缺失');
         }
 
         // 4. PUT 分片

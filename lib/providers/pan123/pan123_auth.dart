@@ -83,13 +83,26 @@ class Pan123AuthProvider implements AuthProvider {
   Future<void> cancelLogin() async {}
 
   @override
+  Future<bool> hasSavedCredentials() async {
+    final t = await getAccessToken();
+    return t != null && t.isNotEmpty;
+  }
+
+  @override
+  Future<bool> restoreSession() => restoreToken();
+
+  @override
   Future<String?> getAccessToken() async {
-    if (_token != null) return _token;
+    if (_token != null && _token!.isNotEmpty) return _token;
     final raw = await _store.read(Pan123Config.storeKey);
-    if (raw == null) return null;
-    final map = jsonDecode(raw) as Map<String, dynamic>;
-    _token = map['token'] as String?;
-    return _token;
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      _token = map['token'] as String?;
+      return _token;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 恢复本地 token（登录页调用）

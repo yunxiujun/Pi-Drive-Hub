@@ -7,7 +7,6 @@ library;
 import 'dart:async';
 import 'dart:convert';
 
-
 import '../../core/providers/auth_provider.dart';
 import '../../core/storage/token_store.dart';
 import 'cookie_jar.dart';
@@ -30,29 +29,58 @@ class BaiduClientAuthProvider implements AuthProvider {
   }
 
   @override
-  Stream<AuthSession> get updates =>
-      const Stream<AuthSession>.empty();
+  Stream<AuthSession> get updates => const Stream<AuthSession>.empty();
 
   @override
   Future<void> cancelLogin() async {}
 
-  /// 客户端协议以 BDUSS 为会话标识
   @override
-  Future<String?> getAccessToken() async {
-    final raw = await _store.read('baidu_client');
-    if (raw == null) return null;
-    final map = jsonDecode(raw) as Map<String, dynamic>;
-    return map['BDUSS'] as String?;
+  Future<bool> hasSavedCredentials() async {
+    final map = await _readCookieMap();
+    final bduss = map?['BDUSS'];
+    return bduss != null && bduss.isNotEmpty;
   }
 
-  /// 加载本地保存的 cookie 到 jar（WebView 登录成功后调用）
+  @override
+  Future<bool> restoreSession() => restoreCookies();
+
+  /// 客户端协议以 BDUSS 为会话标识；若内存 CookieJar 为空则自动恢复。
+  @override
+  Future<String?> getAccessToken() async {
+    final cached = cookieJar.get('BDUSS');
+    if (cached != null && cached.isNotEmpty) return cached;
+    final ok = await restoreCookies();
+    if (!ok) return null;
+    return cookieJar.get('BDUSS');
+  }
+
+  /// 加载本地保存的 cookie 到 jar（冷启动或 WebView 登录成功后调用）
   Future<bool> restoreCookies() async {
-    final raw = await _store.read('baidu_client');
-    if (raw == null) return false;
-    final map = jsonDecode(raw) as Map<String, dynamic>;
-    if (map['BDUSS'] == null) return false;
-    cookieJar.loadMap(map.cast<String, String>());
+    final map = await _readCookieMap();
+    if (map == null) return false;
+    final bduss = map['BDUSS'];
+    if (bduss == null || bduss.isEmpty) return false;
+    cookieJar.clear();
+    cookieJar.loadMap(map);
     return true;
+  }
+
+  Future<Map<String, String>?> _readCookieMap() async {
+    final raw = await _store.read('baidu_client');
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final out = <String, String>{};
+      decoded.forEach((key, value) {
+        if (key != null && value != null) {
+          out[key.toString()] = value.toString();
+        }
+      });
+      return out;
+    } catch (_) {
+      return null;
+    }
   }
 
   @override

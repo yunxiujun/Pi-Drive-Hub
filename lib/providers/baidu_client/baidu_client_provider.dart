@@ -82,6 +82,7 @@ class BaiduClientProvider implements CloudProvider {
   }
 
   /// 搜索文件（客户端协议独有能力）
+  @override
   Future<List<CloudFile>> search(String keyword) async {
     final list = await api.search(keyword);
     return list.map(_toCloudFile).toList();
@@ -130,7 +131,8 @@ class BaiduClientProvider implements CloudProvider {
     TransferProgress? onProgress,
   }) async {
     final file = File(localPath);
-    final name = file.uri.pathSegments.last;
+    final segs = localPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    final name = segs.isEmpty ? file.uri.pathSegments.last : segs.last;
     final remotePath = remoteDir == '/' ? '/$name' : '$remoteDir/$name';
     final bytes = await file.readAsBytes();
     await api.upload(remotePath, bytes, onProgress: onProgress);
@@ -140,13 +142,14 @@ class BaiduClientProvider implements CloudProvider {
   Future<void> download(
     String remotePath,
     String localDir, {
+    String? targetFilePath,
     TransferProgress? onProgress,
     bool Function()? isCanceled,
     Set<int>? completedBlocks,
     void Function(int, Set<int>)? onBlocks,
   }) async {
     final name = remotePath.split('/').last;
-    final localPath = '$localDir/$name';
+    final localPath = targetFilePath ?? '$localDir${Platform.pathSeparator}$name';
     await api.download(remotePath, localPath,
         onProgress: onProgress,
         isCanceled: isCanceled,

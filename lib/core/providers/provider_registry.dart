@@ -31,6 +31,11 @@ class ProviderRegistry {
     }
     return null;
   }
+
+  /// 清空注册（仅用于测试隔离）
+  void clearForTest() {
+    _providers.clear();
+  }
 }
 
 /// 预置注册：百度网盘双通道（官方 OAuth + 客户端协议）+ 夸克网盘（占位）。

@@ -488,17 +488,30 @@ class BaiduClientApi {
     // 计算分块数（此处 total 已确认非 null）
     final fileSize = total;
     final blockCount = (fileSize + chunkSize - 1) ~/ chunkSize;
-    // 断点续传：记录已完成分片
+    // 断点续传：记录已完成分片，若本地临时文件缺失或长度不足则清理过期记录
     final doneBlocks = completedBlocks ?? <int>{};
+    if (!file.existsSync()) {
+      doneBlocks.clear();
+      await file.create(recursive: true);
+    }
+    final existingLength = await file.length();
+    doneBlocks.removeWhere((index) {
+      if (index < 0 || index >= blockCount) return true;
+      final blockEnd = min((index + 1) * chunkSize, fileSize);
+      return blockEnd > existingLength;
+    });
     var nextBlock = 0;
-    // 关键：断点续传时用不截断模式打开（write 会清空已下载数据！），
-    // 全新下载才用 write 截断
+    // 关键：断点续传时使用 FileMode.writeOnly（不截断且允许随机 setPosition 写入，
+    // 避免 writeOnlyAppend 在 Windows 上强制追加到末尾导致数据错位）。
     final raf = await file.open(
-      mode: doneBlocks.isEmpty ? FileMode.write : FileMode.writeOnlyAppend,
+      mode: doneBlocks.isEmpty ? FileMode.write : FileMode.writeOnly,
     );
     try {
       await raf.truncate(total);
-      var completed = doneBlocks.length * chunkSize;
+      var completed = doneBlocks.fold<int>(0, (sum, index) {
+        final blockStart = index * chunkSize;
+        return sum + min(chunkSize, fileSize - blockStart);
+      });
       onProgress?.call(completed, total);
       final errors = <Object>[];
 
@@ -544,7 +557,7 @@ class BaiduClientApi {
     onProgress?.call(total, total);
   }
 
-  /// 根据文件总大小选择分片大小（断点续传粒度 + 百度分片上限平衡）
+  /// 根据文件总大小选择分片大小（断点续传粒度 + 大文件持续吞吐平衡）
   int _selectChunkSize(int? totalBytes) {
     if (totalBytes == null || totalBytes <= 0) {
       return 1 * 1024 * 1024;
@@ -555,7 +568,10 @@ class BaiduClientApi {
     if (totalBytes < 50 * 1024 * 1024) {
       return 512 * 1024; // 10~50MB：512KB 分片
     }
-    return 1 * 1024 * 1024; // >50MB：1MB 分片
+    if (totalBytes < 200 * 1024 * 1024) {
+      return 1 * 1024 * 1024; // 50~200MB：1MB 分片
+    }
+    return 4 * 1024 * 1024; // >=200MB：4MB 分片，显著降低 GB 级文件 Range 往返开销
   }
 
   /// 下载单个分片：流式读取 + 超时 + 自动重试（最多 3 次）。

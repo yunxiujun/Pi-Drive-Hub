@@ -117,6 +117,8 @@ void TrayManagerPlugin::RegisterWithRegistrar(
 
 TrayManagerPlugin::TrayManagerPlugin(flutter::PluginRegistrarWindows* registrar)
     : registrar(registrar) {
+  ZeroMemory(&nid, sizeof(NOTIFYICONDATA));
+  ZeroMemory(&niif, sizeof(NOTIFYICONIDENTIFIER));
   window_proc_id = registrar->RegisterTopLevelWindowProcDelegate(
       [this](HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         return HandleWindowProc(hwnd, message, wparam, lparam);
@@ -125,7 +127,24 @@ TrayManagerPlugin::TrayManagerPlugin(flutter::PluginRegistrarWindows* registrar)
 }
 
 TrayManagerPlugin::~TrayManagerPlugin() {
-  registrar->UnregisterTopLevelWindowProcDelegate(window_proc_id);
+  if (tray_icon_setted) {
+    Shell_NotifyIcon(NIM_DELETE, &nid);
+    tray_icon_setted = false;
+  }
+  if (nid.hIcon != nullptr) {
+    DestroyIcon(nid.hIcon);
+    nid.hIcon = nullptr;
+  }
+  if (hMenu != nullptr) {
+    DestroyMenu(hMenu);
+    hMenu = nullptr;
+  }
+  if (window_proc_id != -1) {
+    registrar->UnregisterTopLevelWindowProcDelegate(window_proc_id);
+    window_proc_id = -1;
+  }
+  channel.reset();
+  plugin_already_registered = false;
 }
 
 void TrayManagerPlugin::_CreateMenu(HMENU menu, flutter::EncodableMap args) {
@@ -186,7 +205,11 @@ std::optional<LRESULT> TrayManagerPlugin::HandleWindowProc(HWND hWnd,
   if (message == WM_DESTROY) {
     if (tray_icon_setted) {
       Shell_NotifyIcon(NIM_DELETE, &nid);
+      tray_icon_setted = false;
+    }
+    if (nid.hIcon != nullptr) {
       DestroyIcon(nid.hIcon);
+      nid.hIcon = nullptr;
     }
   } else if (message == WM_COMMAND) {
     flutter::EncodableMap eventData = flutter::EncodableMap();
@@ -240,9 +263,14 @@ HWND TrayManagerPlugin::GetMainWindow() {
 void TrayManagerPlugin::Destroy(
     const flutter::MethodCall<flutter::EncodableValue>& method_call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-  Shell_NotifyIcon(NIM_DELETE, &nid);
-  DestroyIcon(nid.hIcon);
-  tray_icon_setted = false;
+  if (tray_icon_setted) {
+    Shell_NotifyIcon(NIM_DELETE, &nid);
+    tray_icon_setted = false;
+  }
+  if (nid.hIcon != nullptr) {
+    DestroyIcon(nid.hIcon);
+    nid.hIcon = nullptr;
+  }
 
   result->Success(flutter::EncodableValue(true));
 }

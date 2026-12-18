@@ -1,7 +1,7 @@
 name: pi_pan
 description: "干净无广告的多网盘客户端（百度网盘 / 夸克网盘 / 123云盘）"
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ^3.7.2
@@ -35,7 +35,14 @@ flutter:
   assets:
     - assets/app_icon.ico
 
-# tray_manager 本地 patch：修复 Windows 菜单不自动消失问题
+# 本地 patch：
+# 1. tray_manager：修复 Windows 菜单不自动消失与退出时资源清理
+# 2. flutter_secure_storage_windows：移除对 MSVC ATL (atlstr.h) 的非必需依赖，保持原 DPAPI 存储格式完全兼容
+# 3. flutter_inappwebview_windows：修复静态 WinRT/Compositor/RoHelper 拖延至 DllMain 释放导致的 0xE0464645 (Unknown Hard Error)
 dependency_overrides:
   tray_manager:
     path: windows/tray_manager_local
+  flutter_secure_storage_windows:
+    path: windows/flutter_secure_storage_windows_local
+  flutter_inappwebview_windows:
+    path: windows/flutter_inappwebview_windows_local

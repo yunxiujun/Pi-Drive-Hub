@@ -65,6 +65,12 @@ abstract class AuthProvider {
   /// 当前有效的 access token；未登录或过期时返回 null
   Future<String?> getAccessToken();
 
+  /// 是否存在本地保存的凭据（仅检查存在性，不输出敏感内容）
+  Future<bool> hasSavedCredentials() async => (await getAccessToken()) != null;
+
+  /// 将本地保存的凭据恢复到内存会话中（供 API 请求使用）
+  Future<bool> restoreSession() async => (await getAccessToken()) != null;
+
   /// 退出登录，清除本地凭据
   Future<void> logout();
 }

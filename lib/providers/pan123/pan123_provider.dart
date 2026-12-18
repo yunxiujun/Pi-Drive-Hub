@@ -1,6 +1,8 @@
 /// 123 云盘 Provider：账号密码登录 + 私有 API 操作。
 library;
 
+import 'dart:io';
+
 import '../../core/models/cloud_account.dart';
 import '../../core/models/cloud_file.dart';
 import '../../core/providers/auth_provider.dart';
@@ -71,6 +73,7 @@ class Pan123Provider implements CloudProvider {
   }
 
   /// 搜索文件
+  @override
   Future<List<CloudFile>> search(String keyword) async {
     final list = await api.search(keyword);
     return list.map((f) => _toCloudFile(f, '')).toList();
@@ -134,6 +137,7 @@ class Pan123Provider implements CloudProvider {
   Future<void> download(
     String remotePath,
     String localDir, {
+    String? targetFilePath,
     TransferProgress? onProgress,
     bool Function()? isCanceled,
     Set<int>? completedBlocks,
@@ -157,8 +161,9 @@ class Pan123Provider implements CloudProvider {
       throw Pan123ApiException(-1, '无法获取文件信息: $remotePath');
     }
     final name = remotePath.split('/').last;
-    await api.download(m.fileId, m.etag, m.s3KeyFlag, m.size, m.type,
-        '$localDir/$name',
+    final dest = targetFilePath ?? '$localDir${Platform.pathSeparator}$name';
+    await api.download(m.fileId, m.etag, m.s3KeyFlag, m.size, m.type, dest,
+        remoteFileName: name,
         onProgress: onProgress,
         isCanceled: isCanceled,
         completedBlocks: completedBlocks,

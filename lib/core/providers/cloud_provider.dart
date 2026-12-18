@@ -43,15 +43,19 @@ abstract class CloudProvider {
     TransferProgress? onProgress,
   });
 
-  /// 下载网盘文件到本地目录
+  /// 下载网盘文件到本地目录（若指定 [targetFilePath]，则直接写入该目标路径）
   Future<void> download(
     String remotePath,
     String localDir, {
+    String? targetFilePath,
     TransferProgress? onProgress,
     bool Function()? isCanceled,
     Set<int>? completedBlocks,
     void Function(int, Set<int>)? onBlocks,
   });
+
+  /// 按关键词搜索文件（默认不支持返回空列表）
+  Future<List<CloudFile>> search(String keyword) async => const [];
 
   /// 移动（可选能力，默认抛 [UnimplementedError]）
   Future<void> move(String fromPath, String toDir) {

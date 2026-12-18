@@ -81,6 +81,7 @@ class QuarkProvider implements CloudProvider {
   }
 
   /// 搜索文件（按文件名，夸克无全盘搜索，用列表接口 + 全目录递归近似）
+  @override
   Future<List<CloudFile>> search(String keyword) async {
     final results = <CloudFile>[];
     await _searchRecursive(keyword, rootFid, '', results);
@@ -143,8 +144,8 @@ class QuarkProvider implements CloudProvider {
     String remoteDir, {
     TransferProgress? onProgress,
   }) async {
-    final file = File(localPath);
-    final name = file.uri.pathSegments.last;
+    final segs = localPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    final name = segs.isEmpty ? File(localPath).uri.pathSegments.last : segs.last;
     final dirFid = await _resolveFid(remoteDir);
     await api.upload(localPath, dirFid, name, onProgress: onProgress);
   }
@@ -153,6 +154,7 @@ class QuarkProvider implements CloudProvider {
   Future<void> download(
     String remotePath,
     String localDir, {
+    String? targetFilePath,
     TransferProgress? onProgress,
     bool Function()? isCanceled,
     Set<int>? completedBlocks,
@@ -160,7 +162,8 @@ class QuarkProvider implements CloudProvider {
   }) async {
     final fid = await _resolveFid(remotePath);
     final name = remotePath.split('/').last;
-    await api.download(fid, '$localDir/$name',
+    final dest = targetFilePath ?? '$localDir${Platform.pathSeparator}$name';
+    await api.download(fid, dest,
         onProgress: onProgress,
         isCanceled: isCanceled,
         completedBlocks: completedBlocks,

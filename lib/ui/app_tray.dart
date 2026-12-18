@@ -1,10 +1,11 @@
-/// 系统托盘支持：最小化/关闭时隐藏到托盘，托盘菜单恢复或退出。
-///
-/// 依赖 tray_manager + window_manager（Windows 桌面端）。
-/// 需在 main() 中先 `await AppTray.init()` 完成托盘与窗口初始化。
+/// 系统托盘与优雅退出管理：
+/// - 彻底移除 dart:io 的 exit(0) 强制终止，改为先停止后台任务与服务、销毁托盘、
+///   解除 preventClose 再走标准 Win32 windowManager.destroy()，根治 Windows
+///   关闭时触发 `Unknown Hard Error` 的进程卸载异常。
+/// - 增加重入锁，防止连续点击关闭按钮或托盘退出并发执行。
 library;
 
-import 'dart:io';
+import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:tray_manager/tray_manager.dart';
@@ -15,82 +16,119 @@ const String _trayIconAsset = 'assets/app_icon.ico';
 
 class AppTray {
   static bool _initialized = false;
+  static bool _exiting = false;
+  static Future<void> Function()? _onBeforeExit;
 
   /// 是否已初始化
   static bool get initialized => _initialized;
 
-  /// 初始化托盘与窗口行为（在 runApp 前调用）
+  /// 是否正在执行安全退出流程
+  static bool get isExiting => _exiting;
+
+  /// 注册退出前清理钩子（停止下载/上传文件句柄与本地 MCP 服务）。
+  static void registerBeforeExit(Future<void> Function()? callback) {
+    _onBeforeExit = callback;
+  }
+
+  /// 初始化托盘与窗口行为（在 runApp 前调用）。
+  /// 注意：不在此处提前 setPreventClose(true)，改为在根 Widget 注册
+  /// WindowListener 后再启用拦截，消除冷启动瞬间点关闭被吞掉的竞态窗口。
   static Future<void> init() async {
     if (_initialized) return;
 
-    // window_manager：拦截窗口事件（最小化/关闭 → 隐藏到托盘）
     await windowManager.ensureInitialized();
-    await windowManager.setPreventClose(true); // 拦截关闭按钮
 
-    // tray_manager：托盘图标 + 菜单
+    // 设定合理的桌面窗口最小尺寸，避免窄窗布局挤坏
+    try {
+      await windowManager.setMinimumSize(const Size(760, 520));
+    } catch (_) {}
+
     try {
       await trayManager.setIcon(_trayIconAsset);
     } catch (e) {
-      // 图标加载失败不阻塞启动（仅无托盘图标）
       debugPrint('[tray] setIcon 失败: $e');
     }
-    await trayManager.setToolTip('Pi Drive Hub');
+    await trayManager.setToolTip('PI 网盘 · Pi Drive Hub');
     await trayManager.setContextMenu(Menu(items: [
-      MenuItem(key: 'exit', label: '退出'),
+      MenuItem(key: 'show', label: '打开主窗口'),
+      MenuItem.separator(),
+      MenuItem(key: 'exit', label: '安全退出'),
     ]));
 
     _initialized = true;
   }
 
-  /// 隐藏主窗口到托盘（供最小化/关闭事件调用）。
-  /// 注：window_manager 的 setSkipTaskbar 在 Windows 上与托盘交互会崩溃
-  /// （window_manager_plugin.dll 0xc0000005），因此仅最小化窗口，
-  /// 任务栏仍保留图标，托盘图标可右键退出/双击恢复。
+  /// 监听器挂载完成后开启关闭拦截。
+  static Future<void> enableCloseInterception() async {
+    if (!_initialized || _exiting) return;
+    try {
+      await windowManager.setPreventClose(true);
+    } catch (_) {}
+  }
+
+  /// 隐藏/最小化到托盘（使用 minimize 避免 setSkipTaskbar 已知插件崩溃）
   static Future<void> hideToTray() async {
-    if (!_initialized) return;
+    if (!_initialized || _exiting) return;
     await windowManager.minimize();
   }
 
   /// 从托盘恢复主窗口
   static Future<void> showFromTray() async {
-    if (!_initialized) return;
-    await windowManager.restore();
+    if (!_initialized || _exiting) return;
+    if (await windowManager.isMinimized()) {
+      await windowManager.restore();
+    }
     await windowManager.show();
     await windowManager.focus();
   }
 
-  /// 完全退出（销毁托盘 + 关窗口）。
-  /// 用 exit(0) 立即终止进程：window_manager.destroy() 走异步
-  /// WM_SYSCOMMAND/SC_CLOSE 消息，配合 preventClose 有延迟/卡顿。
+  /// 优雅安全退出：
+  /// 1. 防止重入；
+  /// 2. 等待下载/上传文件句柄与 MCP HTTP 服务优雅停止；
+  /// 3. 安全销毁托盘图标；
+  /// 4. 解除关闭拦截并调用标准 Win32 windowManager.destroy()，
+  ///    让 FlutterWindow::OnDestroy -> PostQuitMessage(0) -> CoUninitialize 完整执行。
   static Future<void> exitApp() async {
+    if (_exiting) return;
+    _exiting = true;
+
+    try {
+      await _onBeforeExit?.call().timeout(const Duration(seconds: 4));
+    } catch (_) {}
+
     if (_initialized) {
       try {
         await trayManager.destroy();
       } catch (_) {}
+      try {
+        await windowManager.setPreventClose(false);
+      } catch (_) {}
+      try {
+        // 必须调用 close()（投递 WM_SYSCOMMAND/SC_CLOSE -> WM_CLOSE -> DestroyWindow），
+        // 绝不能调用 destroy()（其内部仅 PostQuitMessage(0)，会导致 HWND 直到
+        // CoUninitialize 与 ~FlutterWindow 后才销毁，触发 0xC000041D 回调崩溃）。
+        await windowManager.close();
+      } catch (_) {}
     }
-    // 立即退出进程（托盘图标随进程终止被系统清理）
-    exit(0);
   }
 }
 
-/// 应用托盘监听器：接入 TrayListener + WindowListener。
-/// 用法：在根 State 上 `with AppTrayMixin`，并覆写 [onWindowMinimize] 等回调。
+/// 应用托盘与窗口关闭监听器：接入 TrayListener + WindowListener。
 mixin AppTrayMixin<T extends StatefulWidget> on State<T>
     implements TrayListener, WindowListener {
-  /// 是否启用"最小化到托盘"（默认 true，调试时可关闭）
-  bool get trayEnabled => true;
-
-  // ---------- 窗口事件：最小化/关闭 → 隐藏到托盘 ----------
+  /// 是否在点关闭按钮时隐藏到托盘（由设置决定；默认 false 直接安全退出）
+  bool get shouldHideToTrayOnClose => false;
 
   @override
-  void onWindowMinimize() async {
-    if (!trayEnabled) return;
-    // 用户点最小化按钮：窗口已最小化到任务栏，托盘图标保持可用
-  }
+  void onWindowMinimize() async {}
 
   @override
   void onWindowClose() async {
-    // 用户点右上角 X（或任务栏关闭）：直接退出，含托盘
+    if (AppTray.isExiting) return;
+    if (shouldHideToTrayOnClose) {
+      await AppTray.hideToTray();
+      return;
+    }
     await AppTray.exitApp();
   }
 
@@ -136,15 +174,10 @@ mixin AppTrayMixin<T extends StatefulWidget> on State<T>
   @override
   void onWindowEvent(String eventName) {}
 
-  // ---------- 托盘事件 ----------
-
-  // 双击检测：记录上次左键按下时间
   DateTime? _lastLeftClick;
 
   @override
   void onTrayIconMouseDown() {
-    // 左键：检测双击（间隔 <300ms 视为双击 → 打开主窗口）；
-    // 单击不弹菜单（Windows 标准：单击仅选中）
     final now = DateTime.now();
     if (_lastLeftClick != null &&
         now.difference(_lastLeftClick!) < const Duration(milliseconds: 300)) {
@@ -157,6 +190,7 @@ mixin AppTrayMixin<T extends StatefulWidget> on State<T>
 
   @override
   void onTrayIconRightMouseDown() {
+    if (AppTray.isExiting) return;
     trayManager.popUpContextMenu();
   }
 
